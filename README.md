@@ -8,7 +8,7 @@ An unofficial CLI that reads and sends messages in the KakaoTalk app you are sig
 
 [한국어](README.ko.md) · Rust 1.89+
 
-[![license](https://img.shields.io/github/license/elfenomenokim/kakaocli)](LICENSE)
+[![crates.io](https://img.shields.io/crates/v/kakaocli)](https://crates.io/crates/kakaocli) [![license](https://img.shields.io/github/license/elfenomenokim/kakaocli)](LICENSE)
 
 [Pick your setup](#pick-your-setup) · [Install](#install) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Reference](#reference)
 
@@ -98,6 +98,14 @@ account is signed in there. Reads never cross devices: a chat open on the phone 
 
 Prebuilt binaries are on the [v0.1.0 release](../../releases/tag/v0.1.0) page. Only the
 platforms below were actually run; everything else is build-from-source.
+
+With a Rust toolchain (macOS, Linux):
+
+```sh
+cargo install kakaocli
+```
+
+On Windows use the release zip below: it carries the ONNX Runtime DLLs that RapidOCR needs.
 
 ### macOS (Apple silicon and Intel, universal)
 

@@ -8,7 +8,7 @@
 
 [English](README.md) · Rust 1.89+
 
-[![license](https://img.shields.io/github/license/elfenomenokim/kakaocli)](LICENSE)
+[![crates.io](https://img.shields.io/crates/v/kakaocli)](https://crates.io/crates/kakaocli) [![license](https://img.shields.io/github/license/elfenomenokim/kakaocli)](LICENSE)
 
 [사용 환경 고르기](#사용-환경-고르기) · [설치](#설치) · [빠른 시작](#빠른-시작) · [동작 원리](#동작-원리) · [레퍼런스](#레퍼런스)
 
@@ -98,6 +98,14 @@ CLI는 컴퓨터에서 실행되고 adb로 폰을 읽습니다. 폰에는 아무
 
 빌드된 바이너리는 [v0.1.0 릴리스](../../releases/tag/v0.1.0)에 있습니다. 아래 플랫폼만
 실제로 실행했고, 나머지는 소스에서 빌드합니다.
+
+Rust가 설치돼 있다면(macOS, Linux):
+
+```sh
+cargo install kakaocli
+```
+
+Windows에서는 아래 릴리스 zip을 쓰세요. RapidOCR에 필요한 ONNX Runtime DLL이 들어 있습니다.
 
 ### macOS (Apple silicon과 Intel, universal)
 

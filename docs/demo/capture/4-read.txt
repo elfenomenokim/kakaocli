@@ -1,24 +1,24 @@
-오전 4:03 me: kakaocli 데모 준비 중
-오전 4:03 me: Hello from kakaocli!
---:-- me: 이 채팅은 CLI가 읽고 씁니다
---:-- me: Reading this chat from the terminal
-오전 4:04 me: 한국어 인식도 됩니다
-오전 4:04 me: Korean OCR works too
---:-- me: 검증 후에만 본냅니다
+오전 4:10 me: Here we go
+오전 4:10 me: Hello from kakaocli!
+오전 4:30 me: Hello from kakaocli!
+오전 4:32 me: Hello from kakaocli!
+오전 4:33 me: 확인 후에만 전송합니다
 --:-- me: Send only after verification
-오전 4:05 me: 데모 메시지 9
-오전 4:05 me: Demo message 10
---:-- me: 거의 다 됐습니다
---:-- me: Almost there
---:-- me: 마지막 준비
-오전 4:06 me: Ready for the demo
-오전 4:06 me: kakaocli 0.1.0
-오전 4:07 me: 곧 공개합니다
-오전 4:07 me: 데모 메시지 17
-오전 4:08 me: Demo message 18
-오전 4:08 me: 거의 다 왔습니다
---:-- me: Nearly there
---:-- me: 화면이 깨끗해졌습니다
---:-- me: The window is clean now
-오전 4:09 me: 이제 시작합니다
-오전 4:09 me: Here we go
+--:-- me: 데모를 다시 찍습니다
+오전 4:47 me: Re-shooting the demo
+오전 4:47 me: 한국어 맞춤법을 점검했습니다
+--:-- me: Korean proofread done
+--:-- me: 이 줄은 새로 쓴 줄입니다
+오전 4:48 me: This line is freshly written
+오전 4:48 me: 깨끗한 화면입니다
+--:-- me: A clean window now
+--:-- me: 곧 공개합니다
+--:-- me: Public soon
+오전 4:49 me: kakaocli 0.1.0
+오전 4:49 me: 데모 메시지 19
+--:-- me: Demo message 20
+--:-- me: 거의 다 지웠습니다
+오전 4:50 me: Almost all pushed out
+오전 4:50 me: 마지막 한 줄
+--:-- me: One last line
+오전 4:51 me: 끝
