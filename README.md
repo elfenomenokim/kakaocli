@@ -10,7 +10,7 @@ An unofficial CLI that reads and sends messages in the KakaoTalk app you are sig
 
 [![crates.io](https://img.shields.io/crates/v/kakaocli)](https://crates.io/crates/kakaocli) [![license](https://img.shields.io/github/license/elfenomenokim/kakaocli)](LICENSE)
 
-[Pick your setup](#pick-your-setup) · [Install](#install) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Reference](#reference)
+[What it can do](#what-it-can-do) · [Pick your setup](#pick-your-setup) · [Install](#install) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Reference](#reference)
 
 </div>
 
@@ -46,6 +46,35 @@ it says so in its output instead of guessing.
 | Keeps no message history | ✓ | varies | ✓ |
 | Works on the phone you carry | ✗ (one desktop login) | ✓ | ✓ |
 | Scriptable (JSON/JSONL output) | ✗ | ✗ | ✓ |
+
+## What it can do
+
+| Command | What it does | macOS | Windows | Android |
+|---|---|:-:|:-:|:-:|
+| `chats` | List the rooms on the Chats tab, newest first | ✓ | ✓ | ✓ |
+| `read --chat NAME` | Print the visible messages of one room as `[time] sender: text` | ✓ | ✓ | ✓ |
+| `read --watch` | Keep reading and print only new messages (`--interval`, default 5 s) | ✓ | ✓ | ✓ |
+| `read --since-last` | Print only what arrived since the previous read of that room | ✓ | ✓ | ✓ |
+| `send --chat NAME --text TEXT` | Send one message, then read the room back to confirm it landed | ✓ | ✓ | ✓ |
+| `send --dry-run` | Show what would be sent without touching KakaoTalk or the clipboard | ✓ | ✓ | ✓ |
+| `send --self` | Send to your own self chat through the Android share picker | | | ✓ |
+| `friends` | List friends on the Friends tab | | | ✓ |
+| `open-chats` | List the Open Chat rooms you joined | | | ✓ |
+| `index [--refresh]` | Cache room and friend names locally so `--chat` resolves fast and fuzzy | ✓ | ✓ | ✓ |
+| `status` | Running, signed in, screen locked, account and app version | ✓ | ✓ | ✓ |
+| `login` | Sign the desktop app in with your stored ID/password, or wait for phone approval (`--wait-seconds`, `--confirm-logout`) | ✓ | ✓ | |
+| `start` / `quit` | Open or close the desktop app | ✓ | ✓ | |
+| `doctor` | Permissions, OCR engines, adb devices and which optional providers are present | ✓ | ✓ | ✓ |
+| `setup [--check] [--yes]` | Detect this machine and write a first-run config, asking only what applies | ✓ | ✓ | ✓ |
+| `keys set\|list\|remove gemini\|jev\|kakao` | Store optional keys in the OS credential store; `list` shows sources, never values | ✓ | ✓ | ✓ |
+
+Every command takes `--json` (or `--format json|jsonl`) for scripts, `--android --serial SERIAL` to target a phone, and `--config` for another config file.
+
+**Finding the right room.** `--chat` is matched exactly first, then by prefix and Korean initial consonants (초성) against the local index, then, only when the name is still ambiguous, by Jev or Gemini Decision if you configured one. Without any provider, an ambiguous name stops with the candidates instead of guessing.
+
+**Reading.** On Android the text comes from the UI tree. On a desktop the window is captured and read by on-device OCR: Apple Vision then RapidOCR on macOS, RapidOCR then the Windows OCR engine on Windows; Gemini is used first only when you set a key. Sender names, times and date dividers are separated from the message text.
+
+**Sending safely.** Sends are off until `send_enabled = true`. Each send checks that the exact room is open, that the input box is empty (an unsent draft stops it), that nobody used the PC within `idle_seconds`, and that the screen is unlocked; it never overwrites a rich clipboard, types the text, presses Enter and reads the room back. `send_interval_seconds` and `send_burst` rate-limit bursts. KakaoTalk keeps only one PC signed in at a time, so signing in on one computer signs out the previous one.
 
 ## Pick your setup
 
