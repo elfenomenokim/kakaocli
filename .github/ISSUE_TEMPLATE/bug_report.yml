@@ -1,0 +1,57 @@
+name: Bug report
+description: A read returned wrong or no messages, a send misbehaved, or a command failed.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report a security problem here. Use the Security tab's
+        "Report a vulnerability" form. See SECURITY.md.
+        Remove private paths, account details and chat names from anything you paste.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The command you ran and what you observed.
+      placeholder: |
+        kakaocli read --chat "Example" --json returned count 0 with note native_ocr_timeout
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The kakaocli version (`kakaocli --version`) or the commit you built.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Setup and platform
+      description: Android only / Mac only / Windows only / mix, the OS version, and the KakaoTalk version (`kakaocli status`).
+      placeholder: Mac only, macOS 15.2, KakaoTalk 25.9.1
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: doctor output
+      description: Output of `kakaocli doctor` with private paths removed.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: The smallest command sequence that shows the problem, if you have one.
+      render: sh
+    validations:
+      required: false

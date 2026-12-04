@@ -1,0 +1,104 @@
+# Agent guide
+
+## Set up for a user
+
+Goal: the user can run `kakaocli read --chat "<name>"` against the KakaoTalk they are
+signed into, on the setup they actually have (Android only, Mac only, Windows only, or a
+mix). Nothing here needs the person except the steps listed as theirs.
+
+1. Pick the setup with the user. One question: "카카오톡을 쓰는 기기가 무엇인가요? 폰만,
+   Mac만, Windows만, 아니면 섞어서?" Each path below is independent; repeat for each device.
+2. Check what is present.
+   - `kakaocli --version` prints a version. If not, install from Releases or build:
+     `cargo build --release --locked` (Rust 1.89+; Windows also needs the MSVC C++ build
+     tools and the ONNX Runtime DLLs from the README's Install section).
+   - Desktop paths: KakaoTalk is installed and signed in. Android path: `adb version`
+     prints a version and `adb devices` lists the phone as `device` (not `unauthorized`).
+3. Steps only the person can do — say them exactly:
+   - Desktop: "카카오톡에 로그인해 주세요. 다른 PC에서 로그인 중이면 이 PC를 쓸지 묻는
+     창이 뜹니다." Then run `kakaocli login`; if the phone asks, "폰에서 이 컴퓨터를
+     승인해 주세요."
+   - macOS: "시스템 설정 → 개인정보 보호 및 보안에서 이 터미널에 화면 녹음과 손쉬운
+     사용을 허용하고 터미널을 다시 열어 주세요."
+   - Windows: install the Korean OCR language capability if `kakaocli doctor` says it is
+     absent.
+   - Android: "폰에서 개발자 옵션 → USB 디버깅을 켜고, 연결 후 뜨는 승인 창을 허용해
+     주세요. 폰 잠금을 풀고 카카오톡을 열어 두세요."
+4. Prove it works: `kakaocli doctor` (every line answers, no error), then
+   `kakaocli chats` lists at least one room, then `kakaocli read --chat "<exact room>"
+   --json` returns messages. For Android prefix every command with `--android`.
+5. If a step fails, in this order:
+   - `doctor` reports a permission false: redo step 3 for that permission; macOS needs a
+     terminal restart after granting.
+   - "no open room has that exact title": run `kakaocli index --refresh`, then use an
+     exact name from `kakaocli chats`.
+   - "screen has been used within the last N seconds": wait; the idle guard is doing its
+     job. Do not set `agent_only` on a person's own desktop.
+   - Sends refuse: `send_enabled` is false by default; set it in `config.toml` only after
+     a `--dry-run` and a self-chat succeed.
+   - OCR returns no rows: on Windows install the Korean OCR capability; elsewhere retry —
+     the first Vision request on a new binary can compile Apple's model.
+
+## Layout
+
+- `src/main.rs`: CLI, config, read/send orchestration, output formats.
+- `src/macos.rs` + `src/macos/room_list.rs`: macOS capture, Vision OCR, Accessibility.
+- `src/windows.rs`: Windows capture, WinOCR, clipboard-verified send.
+- `src/android.rs`: adb UI-automation read and share-picker send.
+- `src/ocr.rs`, `src/rapidocr.rs`, `src/rapidocr/db.rs`: OCR routing and local PP-OCR.
+- `src/provider.rs`, `src/keys.rs`: optional cloud providers and credential storage.
+- `src/index.rs`, `src/login.rs`, `src/account.rs`: room index, sign-in, account detection.
+- `release/`: public-release preparation (trace work order, public README draft, build
+  script, setup-flow proposal). Not part of the exported tool.
+
+## Build and test
+
+```sh
+cargo build --release --locked
+cargo test --locked
+```
+
+There are no unit tests yet; the build on all three desktop targets is the current
+suite. `release/build.sh` produces the distributable binaries (macOS universal, Windows
+x64 with the pinned ONNX Runtime DLLs) and their SHA-256 manifests.
+
+## Implementation rules
+
+- Never type into KakaoTalk without verifying the exact room and an empty, focused
+  composer first; never treat `enter_dispatched` or `appeared` as delivery.
+- The idle guard (`idle_seconds`, unlocked screen) gates every input and every room
+  navigation on a shared desktop; `agent_only` only on a dedicated automation desktop.
+- Reads return only the visible conversation; no history files, no protocol, no servers.
+- A send requires `send_enabled = true`, the rate slot, and a verified paste/readback.
+- Keys live in the OS credential store or a `0600`/owner-ACL file; logs and `doctor`
+  report sources, never values. Only anonymous match features or bubble geometry may
+  leave the device for a provider decision — never names, text or the index.
+- New dependencies need a reason in the pull request; the CLI stays buildable with
+  `cargo build --release --locked` on macOS, Windows and Linux.
+
+## Code review rules
+
+A change is a real defect when it:
+
+- can type or send into a room other than the verified exact one;
+- skips the empty-composer check, the paste readback, the rate limit, or the
+  idle/unlocked guard before input;
+- treats `enter_dispatched` or `appeared` as delivery confirmation;
+- exposes a credential, a private path, a device name or a chat room name in code,
+  logs, output or docs;
+- sends room names, message text or the index to a provider (only anonymous match
+  features or bubble geometry may leave the device);
+- reads windows or screens other than the target KakaoTalk window;
+- breaks the locked release build on macOS, Windows or Linux.
+
+Not defects: wording, formatting, comment style, requested extra tests, or a renamed
+private helper.
+
+## Do not
+
+- Do not publish to GitHub or crates.io, or run `public_export.py --push`, without owner
+  review.
+- Do not put real home paths, host names, device names, credentials, chat room names or
+  account data in code, docs or tests. `release/PRIVATE_TRACES.md` lists the known ones.
+- Do not weaken the send verification chain (exact room, empty composer, paste readback,
+  rate limit) to make a test pass.

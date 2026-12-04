@@ -1,0 +1,854 @@
+use crate::{Message, Profile, Settings, Window, keys, native, provider, rapidocr};
+use anyhow::{Context, Result, ensure};
+use image::{ImageFormat, ImageReader, RgbImage};
+use regex::Regex;
+use std::{collections::BTreeMap, sync::LazyLock, time::Instant};
+
+#[derive(Debug)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
+pub struct Line {
+    pub text: String,
+    /// x, y, width, height in normalized top-left image coordinates.
+    pub rect: [f32; 4],
+    pub score: Option<f32>,
+}
+static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:(?:오전|오후)\s*)?\d{1,2}:\d{2}(?:\s*(?:AM|PM))?$").unwrap()
+});
+static DATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:\d{4}[./년-]\s*\d{1,2}[./월-]\s*\d{1,2}.*|\d{1,2}월\s*\d{1,2}일.*|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day)?[,]?\s.+)$").unwrap()
+});
+/// The date divider token itself (no trailing `.*`), so the text after it on a
+/// merged OCR line can be kept as the message.
+static DATE_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일(?:\s*\S{1,4}요일)?|\d{1,2}\s*월\s*\d{1,2}\s*일(?:\s*\S{1,4}요일)?)").unwrap()
+});
+static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(.*\S)\s{2,}((?:(?:오전|오후)\s*)?\d{1,2}:\d{2}(?:\s*(?:AM|PM))?)$").unwrap()
+});
+static MAC_STAMP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:(?:오전|오후)\s*\d{1,2}:\d{2}|\d{1,2}:\d{2}\s*(?:AM|PM))").unwrap()
+});
+fn cy(r: [f32; 4]) -> f32 {
+    r[1] + r[3] * 0.5
+}
+fn right(r: [f32; 4]) -> f32 {
+    r[0] + r[2]
+}
+fn clean(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .collect::<String>()
+        .trim()
+        .into()
+}
+struct Bubble {
+    text: String,
+    rect: [f32; 4],
+    side: Option<&'static str>,
+    name: Option<String>,
+    time: Option<String>,
+}
+fn clean_lines(lines: &mut Vec<Line>) {
+    lines.retain_mut(|l| {
+        l.text = clean(&l.text);
+        !l.text.is_empty()
+            && l.rect.iter().all(|v| v.is_finite())
+            && l.rect[2] > 0.0
+            && l.rect[3] > 0.0
+            && !matches!(
+                l.text.as_str(),
+                "메시지를 입력하세요"
+                    | "메시지 입력"
+                    | "Type a message"
+                    | "Send"
+                    | "전송"
+                    | "이모티콘"
+                    | "첨부"
+                    | "+"
+                    | "＋"
+            )
+            && !(l.text.chars().all(|c| c.is_ascii_digit())
+                && l.text.len() <= 3
+                && (l.rect[0] < 0.04 || right(l.rect) > 0.95))
+    });
+}
+fn bodies(mut lines: Vec<Line>, windows_chat: Option<&RgbImage>) -> Vec<Bubble> {
+    clean_lines(&mut lines);
+    lines.sort_by(|a, b| {
+        cy(a.rect)
+            .total_cmp(&cy(b.rect))
+            .then(a.rect[0].total_cmp(&b.rect[0]))
+    });
+    let mut times = Vec::new();
+    let mut result: Vec<Bubble> = Vec::new();
+    let mut divider = false;
+    for l in lines {
+        if DATE.is_match(&l.text) {
+            divider = true;
+            continue;
+        }
+        if CLOCK.is_match(&l.text) {
+            times.push((cy(l.rect), l.rect[0], right(l.rect), l.text));
+            continue;
+        }
+        let (text, explicit_time) = if let Some(parts) = SUFFIX.captures(&l.text) {
+            (parts[1].to_string(), Some(parts[2].to_string()))
+        } else {
+            (l.text, None)
+        };
+        let side = if let Some(frame) = windows_chat {
+            // Do not transcribe contact labels or lettering inside images as text messages.
+            let Some(side) = windows_bubble_side(frame, l.rect) else {
+                continue;
+            };
+            Some(side)
+        } else if right(l.rect) >= 0.82 {
+            Some("me")
+        } else if l.rect[0] <= 0.29 {
+            Some("other")
+        } else {
+            None
+        };
+        if let Some(prev) = result.last_mut().filter(|prev| {
+            !divider
+                && prev.side == side
+                && side.is_some()
+                && prev.time.is_none()
+                && l.rect[1] - (prev.rect[1] + prev.rect[3]) < l.rect[3] * 0.38
+                && ((prev.rect[0] - l.rect[0]).abs() < 0.021
+                    || side == Some("me") && (right(prev.rect) - right(l.rect)).abs() < 0.028)
+                && cy(l.rect) > cy(prev.rect)
+        }) {
+            prev.text.push('\n');
+            prev.text.push_str(&text);
+            prev.rect[3] = (l.rect[1] + l.rect[3]) - prev.rect[1];
+            prev.rect[2] = prev.rect[2].max(l.rect[2]);
+            prev.time = explicit_time;
+        } else {
+            result.push(Bubble {
+                text,
+                rect: l.rect,
+                side,
+                name: None,
+                time: explicit_time,
+            });
+        }
+        divider = false;
+    }
+    for (y, left, r, t) in times {
+        let score = |b: &Bubble| {
+            let bottom = b.rect[1] + b.rect[3];
+            let dy = (y - (bottom - b.rect[3].min(0.028) * 0.4)).abs();
+            let gap = if right(b.rect) <= left + 0.035 {
+                left - right(b.rect)
+            } else if b.rect[0] >= r - 0.035 {
+                b.rect[0] - r
+            } else {
+                1.0
+            };
+            (dy, gap)
+        };
+        if let Some(b) = result
+            .iter_mut()
+            .filter(|b| {
+                let (dy, gap) = score(b);
+                b.time.is_none() && dy <= 0.038 && gap <= 0.24
+            })
+            .min_by(|a, b| {
+                let (ay, ax) = score(a);
+                let (by, bx) = score(b);
+                (ay + ax.abs() * 0.15).total_cmp(&(by + bx.abs() * 0.15))
+            })
+        {
+            b.time = Some(t);
+        }
+    }
+    result
+}
+fn hangul(c: char) -> bool {
+    ('\u{ac00}'..='\u{d7a3}').contains(&c)
+}
+
+fn split_hangul_word(left: &str, right: &str) -> bool {
+    let Some(tail) = left.split_whitespace().last() else {
+        return false;
+    };
+    let Some(head) = right.split_whitespace().next() else {
+        return false;
+    };
+    if !tail.chars().last().is_some_and(hangul) || !head.chars().next().is_some_and(hangul) {
+        return false;
+    }
+    let head = head.trim_end_matches(|c: char| c.is_ascii_punctuation());
+    if matches!(
+        head,
+        "을" | "를"
+            | "은"
+            | "는"
+            | "이"
+            | "가"
+            | "의"
+            | "에"
+            | "도"
+            | "만"
+            | "로"
+            | "으로"
+            | "와"
+            | "과"
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let standalone = matches!(
+            tail,
+            "이" | "그"
+                | "저"
+                | "한"
+                | "새"
+                | "큰"
+                | "각"
+                | "몇"
+                | "두"
+                | "세"
+                | "네"
+                | "더"
+                | "덜"
+                | "안"
+                | "못"
+                | "잘"
+                | "또"
+                | "꼭"
+        );
+        let fragment = tail.chars().count() == 1 && !standalone;
+        let hada = ["한다", "하다", "하며", "하고", "했다", "합니다"]
+            .iter()
+            .any(|suffix| head.starts_with(suffix));
+        let determiner_before_verb = matches!(tail, "이" | "그" | "저") && head.ends_with("합니다");
+        native::korean_word_ok(&format!("{tail}{head}"))
+            && (fragment
+                || hada
+                || determiner_before_verb
+                || !native::korean_word_ok(tail)
+                || !native::korean_word_ok(head))
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+fn windows_plain_theme(frame: &RgbImage) -> bool {
+    let (w, h) = frame.dimensions();
+    [30, 40, 50, 60, 70].into_iter().all(|v| {
+        let [r, g, b] = frame.get_pixel(w / 50, h * v / 100).0;
+        r >= 100 && b.saturating_sub(r) >= 12 && g.saturating_sub(r) >= 8 && b.abs_diff(g) < 32
+    })
+}
+fn windows_bubble_side(frame: &RgbImage, rect: [f32; 4]) -> Option<&'static str> {
+    let (w, h) = frame.dimensions();
+    let x = (rect[0] * w as f32) as u32;
+    let x2 = (right(rect) * w as f32) as u32;
+    let y = (rect[1] * h as f32) as u32;
+    let y2 = ((rect[1] + rect[3]) * h as f32) as u32;
+    let pad = ((y2.saturating_sub(y)) / 6).max(1);
+    let mut yellow = 0;
+    let mut white = 0;
+    for y in [y.saturating_sub(pad), (y2 + pad).min(h - 1)] {
+        for i in 1..=7 {
+            let x = (x + x2.saturating_sub(x) * i / 8).min(w - 1);
+            let [r, g, b] = frame.get_pixel(x, y).0;
+            if r >= 225 && g >= 181 && b < 128 {
+                yellow += 1;
+            }
+            if r >= 242 && g >= 242 && b >= 242 {
+                white += 1;
+            }
+        }
+    }
+    if yellow >= 8 {
+        Some("me")
+    } else if white >= 9 {
+        Some("other")
+    } else {
+        None
+    }
+}
+fn windows_notice_bottom(frame: &RgbImage) -> Option<u32> {
+    let (w, h) = frame.dimensions();
+    let is_blue = |x, y| {
+        let [r, g, b] = frame.get_pixel(x, y).0;
+        (20..=120).contains(&r) && g.saturating_sub(r) >= 35 && b.saturating_sub(g) >= 30
+    };
+    let has_notice = |y| {
+        [88, 90, 92, 94]
+            .into_iter()
+            .all(|x| frame.get_pixel(w * x / 100, y).0.iter().all(|c| *c >= 240))
+    };
+    let icon = (h * 9 / 100..h * 17 / 100).find(|&y| {
+        has_notice(y)
+            && (w * 6 / 100..w / 5).filter(|&x| is_blue(x, y)).count() >= (w / 110).max(3) as usize
+    })?;
+    (icon + h / 32..h / 4).find(|&y| !has_notice(y))
+}
+fn windows_excel_theme(frame: &RgbImage) -> bool {
+    // The spreadsheet theme has a distinctive green title strip, gray grid header,
+    // and a row-number gutter. Do not use its geometry on the regular chat theme.
+    let (w, h) = frame.dimensions();
+    let [r, g, b] = frame.get_pixel(w / 5, h / 100).0;
+    let header = frame.get_pixel(w / 5, h / 9).0;
+    g > r.saturating_add(35)
+        && g > b.saturating_add(25)
+        && (220..=250).contains(&header[1])
+        && header[0].abs_diff(header[2]) < 12
+}
+fn windows_excel_top(frame: &RgbImage) -> u32 {
+    let (w, h) = frame.dimensions();
+    let header = (h as f32 * 0.124).round() as u32;
+    // The pinned notice spans the grid; its blue pin icon and bottom border distinguish it from chat text.
+    let icon = (header..h * 18 / 100).find(|&y| {
+        (w / 10..w / 5)
+            .filter(|&x| {
+                let [r, g, b] = frame.get_pixel(x, y).0;
+                (20..=120).contains(&r) && g.saturating_sub(r) >= 35 && b.saturating_sub(g) >= 30
+            })
+            .count()
+            >= (w / 90).max(3) as usize
+    });
+    icon.and_then(|y| {
+        (y + h / 45..h * 23 / 100).find(|&y| {
+            (w / 9..w * 94 / 100)
+                .step_by(3)
+                .filter(|&x| {
+                    let [r, g, b] = frame.get_pixel(x, y).0;
+                    (216..=243).contains(&r) && r.abs_diff(g) < 8 && r.abs_diff(b) < 8
+                })
+                .count()
+                >= (w / 5) as usize
+        })
+    })
+    .map_or(header, |y| y + 1)
+}
+fn windows_excel_bodies(mut lines: Vec<Line>, width: u32, height: u32) -> Vec<Bubble> {
+    clean_lines(&mut lines);
+    lines.sort_by(|a, b| (a.rect[1] + a.rect[3]).total_cmp(&(b.rect[1] + b.rect[3])));
+    let mut result = Vec::new();
+    let mut group: Vec<Line> = Vec::new();
+    let mut sender = None;
+    let flush =
+        |result: &mut Vec<Bubble>, group: &mut Vec<Line>, sender: Option<&'static str>, time| {
+            let Some(first) = group.first() else {
+                return;
+            };
+            let left = group.iter().map(|l| l.rect[0]).fold(1.0, f32::min);
+            let edge = group.iter().map(|l| right(l.rect)).fold(0.0, f32::max);
+            let side = sender.or(if left >= 0.22 {
+                Some("me")
+            } else {
+                Some("other")
+            });
+            let mut text = first.text.clone();
+            for pair in group.windows(2) {
+                let (a, b) = (&pair[0], &pair[1]);
+                let advance = (b.rect[1] - a.rect[1]) * height as f32;
+                let glyph = a.rect[3] * height as f32;
+                let wrap = (a.rect[0] - b.rect[0]).abs() * width as f32 <= glyph * 0.75
+                    && advance < glyph * 1.8;
+                if !wrap || !split_hangul_word(&a.text, &b.text) {
+                    text.push(' ');
+                }
+                text.push_str(&b.text);
+            }
+            result.push(Bubble {
+                text,
+                rect: [left, first.rect[1], edge - left, first.rect[3]],
+                side,
+                name: None,
+                time,
+            });
+            group.clear();
+        };
+    for l in lines {
+        if right(l.rect) < 0.085 {
+            continue;
+        } // spreadsheet row numbers
+        let time = if is_time(&l.text) {
+            Some(l.text.as_str())
+        } else {
+            // The small AM/PM marker can be read as only 오. Retain the clock, not a guessed marker.
+            l.text
+                .strip_prefix('오')
+                .map(str::trim)
+                .filter(|s| is_time(s))
+        };
+        if let Some(time) = time {
+            flush(&mut result, &mut group, sender, Some(time.to_owned()));
+            sender = None;
+        } else if DATE.is_match(&l.text) {
+            flush(&mut result, &mut group, sender, None);
+            sender = None;
+        } else if l.rect[0] < 0.28 && l.text.ends_with(':') && l.text.chars().count() < 24 {
+            flush(&mut result, &mut group, sender, None);
+            sender = Some("other");
+        } else {
+            group.push(l);
+        }
+    }
+    flush(&mut result, &mut group, sender, None);
+    result
+}
+fn mac_bodies(mut lines: Vec<Line>, width: u32, height: u32) -> Vec<Bubble> {
+    clean_lines(&mut lines);
+    // KakaoTalk shows a timestamp beside or below the last line of a message block.
+    // Sort by baseline so a small timestamp on the same row follows the bubble text.
+    lines.sort_by(|a, b| {
+        let baseline =
+            |l: &Line| l.rect[1] + l.rect[3] + if is_time(&l.text) { 0.006 } else { 0.0 };
+        baseline(a)
+            .total_cmp(&baseline(b))
+            .then(a.rect[0].total_cmp(&b.rect[0]))
+    });
+    let mut rows = Vec::new();
+    let mut current = Vec::new();
+    // KakaoTalk draws the sender's name in a smaller label left of the bubble.
+    // Apple Vision returns it as its own line; without this split it becomes the
+    // first words of the message ("Alice fresh C" instead of Alice / "fresh C").
+    fn sender_label(label: &Line, bubble: &Line) -> bool {
+        label.text.chars().count() <= 24
+            && label.rect[0] + 0.004 <= bubble.rect[0]
+            && label.rect[3] <= bubble.rect[3] * 1.06
+            && (label.rect[1] - bubble.rect[1]).abs() <= bubble.rect[3] * 3.0
+    }
+    let flush = |rows: &mut Vec<Bubble>, current: &mut Vec<Line>, time: Option<String>| {
+        if current.is_empty() {
+            return;
+        }
+        let mut start = 0;
+        let mut end = current.len();
+        let mut name = None;
+        if current.len() >= 2 && sender_label(&current[0], &current[1]) {
+            name = Some(current[0].text.clone());
+            start = 1;
+        } else if current.len() >= 2 && sender_label(&current[end - 1], &current[end - 2]) {
+            name = Some(current[end - 1].text.clone());
+            end -= 1;
+        }
+        let lines = &current[start..end];
+        let Some(first) = lines.first() else { return };
+        let left = lines.iter().map(|l| l.rect[0]).fold(1.0, f32::min);
+        let edge = lines.iter().map(|l| right(l.rect)).fold(0.0, f32::max);
+        let mut text = first.text.clone();
+        for pair in lines.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            let glyph = a.rect[3] * height as f32;
+            let advance = (b.rect[1] - a.rect[1]) * height as f32;
+            // A tight right edge and the same left alignment indicate a visual wrap,
+            // not a paragraph break. Geometry alone cannot tell whether it split a word.
+            let wrapped = (edge - right(a.rect)) * width as f32 <= glyph * 0.90
+                && (a.rect[0] - b.rect[0]).abs() * width as f32 <= glyph * 0.75
+                && (glyph * 0.45..=glyph * 1.70).contains(&advance);
+            if !wrapped || !split_hangul_word(&a.text, &b.text) {
+                text.push(' ');
+            }
+            text.push_str(&b.text);
+        }
+        let side = Some(if left >= 0.22 || edge >= 0.82 {
+            "me"
+        } else {
+            "other"
+        });
+        rows.push(Bubble {
+            text,
+            rect: [left, first.rect[1], edge - left, first.rect[3]],
+            side,
+            name,
+            time,
+        });
+        current.clear();
+    };
+    for l in lines {
+        let stripped = l
+            .text
+            .trim_start_matches(|c: char| "|¦•·‣∙:;–—".contains(c) || c.is_whitespace());
+        // Vision can join a centered date divider with a neighbouring bubble and a
+        // stray glyph ("습 2026년 12월 5일 토요일 ..."). Drop the divider and any
+        // short prefix, keep the text after the date token.
+        let mut line_text = l.text.as_str();
+        if let Some(m) = DATE_TOKEN.find(stripped)
+            && m.start() <= 4
+        {
+            let rest = stripped[m.end()..]
+                .trim_start_matches(|c: char| "|¦•·‣∙:;–—".contains(c) || c.is_whitespace());
+            if rest.is_empty() {
+                flush(&mut rows, &mut current, None);
+                continue;
+            }
+            line_text = rest;
+        }
+        let text = if is_time(stripped) || DATE.is_match(stripped) {
+            stripped
+        } else {
+            line_text
+        };
+        if text.is_empty() {
+            continue;
+        }
+        if DATE.is_match(text) {
+            flush(&mut rows, &mut current, None);
+            continue;
+        }
+        if is_time(text) {
+            flush(&mut rows, &mut current, Some(text.into()));
+            continue;
+        }
+        let (text, time) = match MAC_STAMP.find(text) {
+            Some(t) if t.end() == text.len() => (text[..t.start()].trim(), Some(t.as_str().into())),
+            Some(t) if t.start() == 0 && text[t.end()..].starts_with(char::is_whitespace) => {
+                (text[t.end()..].trim(), Some(t.as_str().into()))
+            }
+            _ => (text, None),
+        };
+        if text.is_empty() {
+            continue;
+        }
+        current.push(Line {
+            text: text.into(),
+            ..l
+        });
+        if time.is_some() {
+            flush(&mut rows, &mut current, time);
+        }
+    }
+    flush(&mut rows, &mut current, None);
+    rows
+}
+fn to_messages(rows: Vec<Bubble>, settings: &Settings) -> Vec<Message> {
+    // Resolve at most one uncertain side per frame; send layout, never chat text.
+    let ambiguous = rows.iter().position(|b| b.side.is_none());
+    let decision = ambiguous.and_then(|i| {
+        let boxes: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| j.abs_diff(i) <= 2)
+            .map(|(j, b)| serde_json::json!({"target":j==i,"rect":b.rect,"side":b.side}))
+            .collect();
+        provider::resolve_side(settings, &boxes)
+    });
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, b)| Message {
+            sender: b.name.or_else(|| b.side.map(str::to_string)).or_else(|| {
+                if Some(i) == ambiguous {
+                    decision.clone()
+                } else {
+                    None
+                }
+            }),
+            time: b.time,
+            text: b.text,
+        })
+        .collect()
+}
+
+pub const NATIVE_TIMEOUT: &str = "native_ocr_timeout";
+
+#[cfg(target_os = "macos")]
+pub fn native_lines(frame: &RgbImage, timeout_ms: u64) -> Option<Vec<Line>> {
+    use std::{sync::mpsc, time::Duration};
+    let started = Instant::now();
+    let frame = frame.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let result = native::run_vision_worker(&frame).unwrap_or_else(|_| Some(Vec::new()));
+            let _ = tx.send(result);
+        })
+        .is_err()
+    {
+        return Some(Vec::new());
+    }
+    match rx.recv_timeout(Duration::from_millis(timeout_ms).saturating_sub(started.elapsed())) {
+        Ok(lines) => lines,
+        Err(mpsc::RecvTimeoutError::Timeout) => None,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Some(Vec::new()),
+    }
+}
+#[cfg(not(target_os = "macos"))]
+pub fn native_lines(frame: &RgbImage, _: u64) -> Option<Vec<Line>> {
+    Some(native::ocr(frame).unwrap_or_default())
+}
+
+/// Recognize a PNG using the host's native OCR, without cropping or calling a cloud provider.
+/// Line boxes are normalized to the original image (left, top, width, height).
+#[allow(dead_code)] // Android owns the screencap call site.
+pub fn png_lines(bytes: &[u8], timeout_ms: u64) -> Result<Vec<Line>> {
+    let reader = || ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Png);
+    let (width, height) = reader()
+        .into_dimensions()
+        .context("invalid PNG screenshot")?;
+    ensure!(
+        (1..=32_000_000).contains(&(u64::from(width) * u64::from(height))),
+        "PNG screenshot dimensions are out of range"
+    );
+    let frame = reader()
+        .decode()
+        .context("decode PNG screenshot")?
+        .into_rgb8();
+    native_lines(&frame, timeout_ms).context("native OCR did not answer")
+}
+
+fn fill_mac_senders(messages: &mut [Message], layout: &[Bubble]) {
+    for message in messages.iter_mut().filter(|m| m.sender.is_none()) {
+        let Some(time) = &message.time else { continue };
+        let mut options = layout.iter().filter(|b| {
+            b.time
+                .as_ref()
+                .is_some_and(|t| t.split_whitespace().eq(time.split_whitespace()))
+        });
+        if let Some(one) = options.next()
+            && options.next().is_none()
+        {
+            message.sender = one.side.map(str::to_string);
+        }
+    }
+}
+
+enum Backend {
+    Native,
+    Gemini,
+    Rapid,
+}
+
+impl Backend {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Native => native::OCR_NAME,
+            Self::Gemini => "gemini-text",
+            Self::Rapid => "rapidocr-onnx",
+        }
+    }
+}
+
+fn backends(settings: &Settings) -> Vec<Backend> {
+    let mut result = Vec::with_capacity(3);
+    if cfg!(target_os = "macos") {
+        result.push(Backend::Native);
+    }
+    if provider::gemini_ocr_available(settings) {
+        result.push(Backend::Gemini);
+    }
+    if rapidocr::available(settings) {
+        result.push(Backend::Rapid);
+    }
+    if cfg!(windows) {
+        result.push(Backend::Native);
+    }
+    result
+}
+
+pub fn provider_order(settings: &Settings) -> Vec<&'static str> {
+    backends(settings).iter().map(Backend::name).collect()
+}
+
+pub fn read(
+    frame: RgbImage,
+    window: &Window,
+    settings: &Settings,
+    p: &Profile,
+    timings: &mut BTreeMap<&'static str, u128>,
+) -> Result<(Vec<Message>, &'static str, Option<&'static str>)> {
+    ensure!(
+        frame.width() >= 100 && frame.height() >= 150,
+        "conversation capture was too small"
+    );
+    let mac = p.platform == "macos";
+    let excel = p.platform == "windows" && windows_excel_theme(&frame);
+    let windows_plain = p.platform == "windows" && windows_plain_theme(&frame);
+    let top = if mac {
+        // The title and unread badge are above the conversation, in a fixed-height header.
+        (78.0 * f64::from(frame.height()) / f64::from(window.rect[3].max(1))).round() as u32
+    } else if excel {
+        windows_excel_top(&frame)
+    } else if windows_plain {
+        windows_notice_bottom(&frame)
+            .unwrap_or_else(|| (frame.height() as f32 * 0.09).round() as u32)
+    } else {
+        (frame.height() as f32 * 0.065).round() as u32
+    };
+    let bottom = (frame.height() as f64
+        * if mac {
+            0.925
+        } else if excel || windows_plain {
+            0.865
+        } else {
+            p.input_y.unwrap_or(0.885) - 0.045
+        })
+    .round() as u32;
+    #[cfg(target_os = "macos")]
+    let viewport = native::conversation_bounds(window);
+    #[cfg(not(target_os = "macos"))]
+    let viewport: Option<(u32, u32, bool)> = None;
+    let verified_empty = viewport.is_some_and(|(_, _, empty)| empty);
+    let (top, bottom) = viewport.map_or((top, bottom), |(y1, y2, _)| {
+        let scale = f64::from(frame.height()) / f64::from(window.rect[3].max(1));
+        (
+            (f64::from(y1) * scale).round() as u32,
+            (f64::from(y2) * scale).round() as u32,
+        )
+    });
+    ensure!(
+        top < bottom && bottom <= frame.height(),
+        "conversation crop was too small"
+    );
+    let pixels = image::imageops::crop_imm(&frame, 0, top, frame.width(), bottom - top).to_image();
+    if viewport.is_some() && flat_history(&pixels) {
+        return Ok((Vec::new(), "none", Some("no_visible_messages")));
+    }
+    let parse = |lines| {
+        if mac {
+            mac_bodies(lines, pixels.width(), pixels.height())
+        } else if excel {
+            windows_excel_bodies(lines, pixels.width(), pixels.height())
+        } else {
+            bodies(lines, windows_plain.then_some(&pixels))
+        }
+    };
+    let missing_gemini =
+        !provider::gemini_ocr_off(settings) && !provider::gemini_ocr_available(settings);
+    if cfg!(windows) && missing_gemini {
+        keys::hint(keys::Kind::Gemini, "Windows chat OCR");
+    }
+    let mut note = None;
+    let mut native_fallback = Vec::new();
+    let mut selected = None;
+    for backend in backends(settings) {
+        let started = Instant::now();
+        match backend {
+            Backend::Native => {
+                let lines = native_lines(&pixels, settings.native_ocr_timeout_ms);
+                timings.insert("native_ocr", started.elapsed().as_millis());
+                let Some(lines) = lines else {
+                    note = Some(NATIVE_TIMEOUT);
+                    if missing_gemini {
+                        keys::hint(keys::Kind::Gemini, "slow or low-confidence OCR");
+                    }
+                    continue;
+                };
+                // Vision also scores counters and wrapped fragments; use the frame mean.
+                let (n, sum) = lines
+                    .iter()
+                    .filter_map(|l| l.score)
+                    .fold((0, 0.0), |(n, sum), score| (n + 1, sum + score));
+                let weak = mac && (n == 0 || sum / (n as f32) < 0.85);
+                let rows = parse(lines);
+                if verified_empty && rows.is_empty() {
+                    return Ok((Vec::new(), "none", Some("no_visible_messages")));
+                }
+                if !weak && !rows.is_empty() {
+                    selected = Some((rows, backend.name()));
+                    break;
+                }
+                if missing_gemini {
+                    keys::hint(keys::Kind::Gemini, "low-confidence OCR");
+                }
+                native_fallback = rows;
+            }
+            Backend::Gemini => {
+                let messages = provider::gemini_ocr(&pixels, settings);
+                timings.insert("gemini_ocr", started.elapsed().as_millis());
+                if let Some(mut messages) = messages {
+                    if mac {
+                        fill_mac_senders(&mut messages, &native_fallback);
+                    }
+                    return Ok((messages, backend.name(), note));
+                }
+            }
+            Backend::Rapid => {
+                let lines = rapidocr::read(&pixels, settings);
+                timings.insert("rapidocr", started.elapsed().as_millis());
+                if let Ok(lines) = lines {
+                    let strong = lines.len() >= 3
+                        && lines.iter().all(|l| l.score.is_some_and(|s| s >= 0.62));
+                    let rows = parse(lines);
+                    if !rows.is_empty() && (strong || rows.len() > native_fallback.len()) {
+                        selected = Some((rows, backend.name()));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let (rows, backend) = selected.unwrap_or((native_fallback, native::OCR_NAME));
+    if rows.is_empty() && note.is_some() {
+        return Ok((Vec::new(), "none", note));
+    }
+    ensure!(
+        !rows.is_empty(),
+        "no conversation text detected; check the window or OCR availability (see doctor)"
+    );
+    let t = Instant::now();
+    let messages = to_messages(rows, settings);
+    timings.insert("parse", t.elapsed().as_millis());
+    Ok((messages, backend, note))
+}
+
+fn flat_history(frame: &RgbImage) -> bool {
+    // The verified history viewport can be genuinely empty. Leave a few pixels for its border/scrollbar.
+    let (width, height) = frame.dimensions();
+    let bg = frame.get_pixel(width / 2, height / 2);
+    (4..height.saturating_sub(4)).all(|y| {
+        (4..width.saturating_sub(10)).all(|x| {
+            frame
+                .get_pixel(x, y)
+                .0
+                .iter()
+                .zip(bg.0)
+                .all(|(a, b)| a.abs_diff(b) <= 3)
+        })
+    })
+}
+
+pub fn is_time(text: &str) -> bool {
+    CLOCK.is_match(text.trim())
+}
+
+pub fn chat_names(lines: Vec<Line>) -> Vec<String> {
+    if !lines
+        .iter()
+        .any(|l| l.rect[1] < 0.22 && matches!(l.text.trim(), "채팅" | "Chats"))
+    {
+        return Vec::new();
+    }
+    chat_rows(&lines)
+        .into_iter()
+        .map(|l| clean(&l.text))
+        .collect()
+}
+pub fn chat_rows(lines: &[Line]) -> Vec<&Line> {
+    // A right-side time/date marks the name row, not the preview underneath.
+    lines
+        .iter()
+        .filter(|l| {
+            l.rect[1] >= 0.12
+                && l.rect[0] >= 0.65
+                && (is_time(&l.text)
+                    || DATE.is_match(l.text.trim())
+                    || matches!(l.text.trim(), "어제" | "Yesterday"))
+        })
+        .filter_map(|stamp| {
+            lines
+                .iter()
+                .filter(|l| {
+                    (0.12..=0.50).contains(&l.rect[0])
+                        && right(l.rect) <= stamp.rect[0] + 0.02
+                        && (cy(l.rect) - cy(stamp.rect)).abs() <= 0.013
+                        && !l.text.trim().is_empty()
+                        && !is_time(&l.text)
+                })
+                .min_by(|a, b| {
+                    (cy(a.rect) - cy(stamp.rect))
+                        .abs()
+                        .total_cmp(&(cy(b.rect) - cy(stamp.rect)).abs())
+                })
+        })
+        .collect()
+}

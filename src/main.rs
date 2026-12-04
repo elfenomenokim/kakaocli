@@ -1,0 +1,978 @@
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use unicode_normalization::UnicodeNormalization;
+
+mod account;
+mod android;
+mod index;
+mod keys;
+mod login;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod native;
+#[cfg(target_os = "windows")]
+#[path = "windows.rs"]
+mod native;
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[path = "unsupported.rs"]
+mod native;
+mod ocr;
+mod provider;
+mod setup;
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(
+            target_os = "windows",
+            target_env = "msvc",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+    )),
+    path = "rapidocr_unavailable.rs"
+)]
+mod rapidocr;
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// Use an attached Android device over ADB (lists, reads, share-picker sends).
+    #[arg(long, global = true)]
+    android: bool,
+    /// Exact adb device serial (or use ANDROID_SERIAL).
+    #[arg(long, global = true, requires = "android")]
+    serial: Option<String>,
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    /// Disable local RapidOCR and its model downloads.
+    #[arg(long, global = true)]
+    no_rapidocr: bool,
+    /// Do not use Gemini to transcribe this conversation.
+    #[arg(long, global = true)]
+    no_gemini: bool,
+    /// Override the idle threshold, in seconds (minimum 1).
+    #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
+    idle_seconds: Option<u64>,
+    #[arg(long, global = true, value_enum, default_value_t = Format::Text, conflicts_with = "json")]
+    format: Format,
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    verb: Verb,
+}
+
+#[derive(Clone, Copy, ValueEnum, PartialEq)]
+enum Format {
+    Text,
+    Json,
+    Jsonl,
+}
+
+#[derive(Subcommand)]
+enum Verb {
+    /// Detect this machine and write a first-run config.
+    Setup {
+        /// Detection and the proposed config only; write nothing.
+        #[arg(long)]
+        check: bool,
+        /// Accept every default without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Manage optional provider credentials.
+    Keys {
+        #[command(subcommand)]
+        action: keys::Action,
+    },
+    Status,
+    /// Inspect or confirm KakaoTalk desktop sign-in without entering credentials.
+    Login {
+        /// Accept a verified prompt that signs out another computer.
+        #[arg(long)]
+        confirm_logout: bool,
+        /// Time to wait for sign-in or phone approval.
+        #[arg(long, default_value_t = 45, value_parser = clap::value_parser!(u64).range(1..=300))]
+        wait_seconds: u64,
+    },
+    /// Cache local KakaoTalk room and friend names.
+    Index {
+        #[arg(long)]
+        refresh: bool,
+    },
+    Chats,
+    /// List friends on the Android KakaoTalk screen.
+    Friends,
+    /// List joined Open Chat rooms on the Android KakaoTalk screen.
+    OpenChats,
+    Read {
+        #[arg(long)]
+        chat: String,
+        #[arg(long)]
+        since_last: bool,
+        /// Report new messages until interrupted.
+        #[arg(long)]
+        watch: bool,
+        #[arg(long, requires = "watch", default_value_t = 5, value_parser = clap::value_parser!(u64).range(5..))]
+        interval: u64,
+    },
+    Send {
+        #[arg(long)]
+        chat: String,
+        #[arg(long)]
+        text: String,
+        /// Use the Android self-chat route with the exact self-chat title from --chat.
+        #[arg(long = "self")]
+        self_chat: bool,
+        /// Print the proposed text without touching KakaoTalk or the clipboard.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Start,
+    Quit,
+    Doctor,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Settings {
+    key_files: Vec<PathBuf>,
+    #[serde(skip)]
+    keys: keys::Keys,
+    send_enabled: bool,
+    agent_only: bool,
+    #[serde(skip)]
+    no_gemini: bool,
+    idle_seconds: u64,
+    native_ocr_timeout_ms: u64,
+    send_interval_seconds: u64,
+    send_burst: u32,
+    rapidocr_enabled: bool,
+    rapidocr_model_dir: Option<PathBuf>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            key_files: Vec::new(),
+            keys: keys::Keys::default(),
+            send_enabled: false,
+            agent_only: false,
+            no_gemini: false,
+            idle_seconds: 120,
+            native_ocr_timeout_ms: 2000,
+            send_interval_seconds: 3,
+            send_burst: 3,
+            rapidocr_enabled: true,
+            rapidocr_model_dir: None,
+        }
+    }
+}
+impl Settings {
+    fn load(path: &Path, optional: bool) -> Result<Self> {
+        let s: Self = match std::fs::read_to_string(path) {
+            Ok(raw) => toml::from_str(&raw)
+                .map_err(|_| anyhow::anyhow!("invalid config: {}", path.display()))?,
+            Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+        };
+        ensure!(
+            s.idle_seconds >= 1
+                && s.send_interval_seconds >= 1
+                && (1..=100).contains(&s.send_burst),
+            "idle_seconds/send_interval_seconds must be positive and send_burst must be 1–100"
+        );
+        ensure!(
+            (1..=60_000).contains(&s.native_ocr_timeout_ms),
+            "native_ocr_timeout_ms must be 1–60000"
+        );
+        Ok(s)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Window {
+    #[serde(skip)]
+    id: usize,
+    #[serde(skip)]
+    pid: u32,
+    title: String,
+    #[serde(skip)]
+    rect: [i32; 4], // x, y, width, height (native display coordinates)
+    #[serde(skip)]
+    front: bool,
+}
+
+struct Profile {
+    platform: &'static str,
+    version: &'static str,
+    input_y: Option<f64>,
+    main: &'static [&'static str],
+    login: &'static [&'static str],
+    login_sheets: &'static [&'static str],
+}
+static MAIN: &[&str] = &["카카오톡", "KakaoTalk", "친구", "Friends", "채팅", "Chats"];
+static LOGIN: &[&str] = &["로그인", "Login", "Log in", "Sign in"];
+static LOGIN_SHEETS: &[&str] = &["다른 기기에서 로그인", "Log out from another device"];
+static PROFILES: &[Profile] = &[
+    Profile {
+        platform: "windows",
+        version: "26.10.0.5364",
+        input_y: Some(0.885),
+        main: MAIN,
+        login: LOGIN,
+        login_sheets: LOGIN_SHEETS,
+    },
+    Profile {
+        platform: "windows",
+        version: "*",
+        input_y: None,
+        main: MAIN,
+        login: LOGIN,
+        login_sheets: LOGIN_SHEETS,
+    },
+    // macOS also requires exact AX window / composer / draft readback before Return.
+    Profile {
+        platform: "macos",
+        version: "*",
+        input_y: Some(0.93),
+        main: MAIN,
+        login: LOGIN,
+        login_sheets: LOGIN_SHEETS,
+    },
+];
+fn profile(version: Option<&str>) -> &'static Profile {
+    let os = std::env::consts::OS;
+    PROFILES
+        .iter()
+        .find(|p| p.platform == os && Some(p.version) == version)
+        .or_else(|| {
+            PROFILES
+                .iter()
+                .find(|p| p.platform == os && p.version == "*")
+        })
+        .unwrap_or(&PROFILES[1])
+}
+fn is_room(p: &Profile, title: &str) -> bool {
+    !title.trim().is_empty()
+        && !p.main.contains(&title)
+        && !p.login.contains(&title)
+        && !p.login_sheets.iter().any(|s| title.starts_with(s))
+}
+fn normal(s: &str) -> String {
+    s.trim().nfc().collect()
+}
+fn exact_room(p: &Profile, chat: &str, w: &Window, read_only: bool) -> bool {
+    if !is_room(p, &w.title) {
+        return false;
+    }
+    let title = normal(&w.title);
+    if title == chat {
+        return true;
+    }
+    if !read_only {
+        return false;
+    }
+    title
+        .strip_prefix(chat)
+        .and_then(|t| t.strip_prefix(" ("))
+        .and_then(|t| t.strip_suffix(')'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+fn read_target(
+    p: &Profile,
+    settings: &Settings,
+    chat: &str,
+    windows: Vec<Window>,
+) -> Result<Window> {
+    let mut matches: Vec<_> = windows
+        .iter()
+        .filter(|w| exact_room(p, chat, w, true))
+        .collect();
+    if matches.len() == 1 {
+        return Ok(matches.remove(0).clone());
+    }
+    if matches.len() > 1 {
+        let foreground: Vec<_> = matches.iter().filter(|w| w.front).collect();
+        if foreground.len() == 1 {
+            return Ok((**foreground[0]).clone());
+        }
+        if let Some(i) = provider::select_window(settings, &matches) {
+            return Ok(matches[i].clone());
+        }
+        bail!("multiple windows have that title; close duplicates or select one in KakaoTalk");
+    }
+    bail!("no open room has that exact title; open it in KakaoTalk (a separate window) and retry");
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Message {
+    sender: Option<String>,
+    time: Option<String>,
+    text: String,
+}
+
+fn digest(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+fn out(f: Format, value: &Value) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    match f {
+        Format::Json => writeln!(stdout, "{}", serde_json::to_string_pretty(value)?)?,
+        Format::Jsonl => writeln!(stdout, "{value}")?,
+        Format::Text => text_out(&mut stdout, value)?,
+    }
+    stdout.flush()?;
+    Ok(())
+}
+fn text_out(stdout: &mut impl Write, value: &Value) -> Result<()> {
+    if let Some(rows) = value["messages"].as_array() {
+        for r in rows {
+            writeln!(
+                stdout,
+                "{} {}: {}",
+                r["time"].as_str().unwrap_or("--:--"),
+                r["sender"].as_str().unwrap_or("?"),
+                visible_text(r["text"].as_str().unwrap_or_default())
+            )?;
+        }
+    } else if let Some(rows) = value["chats"].as_array() {
+        for row in rows {
+            writeln!(stdout, "{}", visible_text(row.as_str().unwrap_or_default()))?;
+        }
+    } else {
+        for (k, v) in value.as_object().context("output must be an object")? {
+            if k == "providers" {
+                if let Some(providers) = v.as_object() {
+                    for (name, provider) in providers {
+                        provider_out(stdout, name, provider)?;
+                    }
+                }
+            } else if k == "native_ocr" {
+                provider_out(stdout, k, v)?;
+            } else if !v.is_null() {
+                writeln!(
+                    stdout,
+                    "{k}: {}",
+                    v.as_str()
+                        .map(visible_text)
+                        .unwrap_or_else(|| v.to_string())
+                )?;
+            }
+        }
+    }
+    if let Some(note) = value["note"].as_str() {
+        writeln!(stdout, "note: {}", visible_text(note))?;
+    }
+    Ok(())
+}
+fn provider_out(stdout: &mut impl Write, name: &str, provider: &Value) -> Result<()> {
+    let available = if provider["present"] == true {
+        "present"
+    } else {
+        "absent"
+    };
+    let adb = if name == "adb" && provider["device_attached"] != true {
+        " (no matching device attached)"
+    } else {
+        ""
+    };
+    let source = provider["key_source"]
+        .as_str()
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+    writeln!(
+        stdout,
+        "{name}: {available}{adb}{source} — {}",
+        provider["improves"].as_str().unwrap_or_default()
+    )?;
+    Ok(())
+}
+fn visible_text(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+fn data_path() -> Result<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+    };
+    Ok(base
+        .context("cannot locate per-user data dir")?
+        .join("kakaocli"))
+}
+fn state_file(dir: &Path, key: &str) -> Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(dir.join(key))?;
+    f.try_lock()
+        .map_err(|_| anyhow::anyhow!("another kakaocli command holds this state"))?;
+    Ok(f)
+}
+fn save(f: &mut std::fs::File, s: &str) -> Result<()> {
+    std::io::Seek::rewind(f)?;
+    f.write_all(s.as_bytes())?;
+    f.set_len(s.len() as u64)?;
+    f.sync_data()?;
+    Ok(())
+}
+fn snapshot_new(
+    dir: &Path,
+    scope: &str,
+    chat: &str,
+    rows: Vec<Message>,
+) -> Result<(Vec<Message>, bool)> {
+    if rows.is_empty() {
+        return Ok((rows, true));
+    }
+    use std::io::Read;
+    let key = digest(format!("{scope}\0{chat}").as_bytes());
+    let mut f = state_file(dir, &format!("last-{key}"))?;
+    let mut old = String::new();
+    (&mut f).take(65).read_to_string(&mut old)?;
+    let hashes: Vec<_> = rows
+        .iter()
+        .map(|r| digest(&serde_json::to_vec(r).expect("serializable message")))
+        .collect();
+    let pos = hashes.iter().rposition(|h| *h == old);
+    let anchor_found = old.is_empty() || pos.is_some();
+    if anchor_found {
+        save(&mut f, hashes.last().unwrap())?;
+    }
+    Ok((
+        if anchor_found {
+            rows.into_iter().skip(pos.map_or(0, |p| p + 1)).collect()
+        } else {
+            vec![]
+        },
+        anchor_found,
+    ))
+}
+fn use_send_slot(dir: &Path, s: &Settings) -> Result<std::fs::File> {
+    use std::io::Read;
+    let mut f = state_file(dir, "send-rate")?;
+    let mut raw = String::new();
+    (&mut f).take(128).read_to_string(&mut raw)?;
+    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let period = s.send_interval_seconds.saturating_mul(1000);
+    let earliest = if raw.is_empty() {
+        0
+    } else {
+        raw.parse::<u64>().context("invalid send-rate state")?
+    };
+    let next = now.max(earliest).saturating_add(period);
+    ensure!(
+        next.saturating_sub(now) <= period.saturating_mul(s.send_burst.into()),
+        "send rate limit reached; wait before sending again"
+    );
+    save(&mut f, &next.to_string())?;
+    Ok(f)
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let fmt = if cli.json { Format::Json } else { cli.format };
+    let dir = data_path()?;
+    let path = cli
+        .config
+        .clone()
+        .unwrap_or_else(|| dir.join("config.toml"));
+    let setup_mode = matches!(cli.verb, Verb::Setup { .. });
+    let mut settings = Settings::load(&path, cli.config.is_none() || setup_mode)?;
+    settings.rapidocr_enabled &= !cli.no_rapidocr;
+    settings.no_gemini = cli.no_gemini;
+    let index_dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let store = keys::Store::new(&path, &settings.key_files);
+    if let Verb::Setup { check, yes } = cli.verb {
+        let code = setup::run(check, yes, &path, &settings, &store)?;
+        std::process::exit(code);
+    }
+    if let Verb::Keys { action } = cli.verb {
+        return out(fmt, &store.run(action)?);
+    }
+    if matches!(cli.verb, Verb::Read { .. } | Verb::Doctor) {
+        settings.keys = store.load();
+    }
+    if !cli.android {
+        desktop_ready(&cli.verb)?;
+    }
+    let idle = cli.idle_seconds.unwrap_or(settings.idle_seconds);
+    let navigation_idle = if settings.agent_only { 0 } else { idle };
+    if let Verb::Send {
+        chat,
+        text,
+        dry_run: true,
+        self_chat,
+    } = &cli.verb
+    {
+        ensure!(!self_chat || cli.android, "--self requires --android");
+        return out(
+            fmt,
+            &json!({"dry_run": true, "chat": chat, "would_paste": text,
+            "send_enabled": settings.send_enabled, "self": self_chat, "platform": if cli.android { "android" } else { std::env::consts::OS }}),
+        );
+    }
+    if let Verb::Login {
+        confirm_logout,
+        wait_seconds,
+    } = cli.verb
+    {
+        ensure!(!cli.android, "sign into KakaoTalk on the Android device");
+        return out(
+            fmt,
+            &login::run(
+                profile(native::version().as_deref()),
+                &store,
+                confirm_logout,
+                navigation_idle,
+                wait_seconds,
+            )?,
+        );
+    }
+    if matches!(cli.verb, Verb::Doctor) {
+        let mut checks = native::doctor();
+        checks.insert(
+            "providers".into(),
+            provider::doctor(&settings, cli.serial.as_deref()),
+        );
+        checks.insert("ocr_order".into(), json!(ocr::provider_order(&settings)));
+        checks.insert(
+            "android_read_order".into(),
+            json!(["android-uiautomator", native::OCR_NAME]),
+        );
+        let desktop_login = login::status(profile(native::version().as_deref()));
+        let android_login =
+            match android::Device::open(cli.serial.as_deref()).and_then(|device| device.status()) {
+                Ok(status) if status["running"] == true => "unconfirmed",
+                Ok(_) => "not_running",
+                Err(_) => "unavailable",
+            };
+        checks.insert(
+            "login".into(),
+            json!({"desktop": desktop_login, "android": android_login}),
+        );
+        checks.insert("config".into(), json!(path));
+        checks.insert("send_enabled".into(), json!(settings.send_enabled));
+        checks.insert("idle_seconds".into(), json!(idle));
+        checks.insert("agent_only".into(), json!(settings.agent_only));
+        checks.insert(
+            "kakao_credentials_source".into(),
+            json!(store.kakao().map(|(_, source)| source)),
+        );
+        #[cfg(target_os = "macos")]
+        checks.insert(
+            "native_ocr_timeout_ms".into(),
+            json!(settings.native_ocr_timeout_ms),
+        );
+        return out(fmt, &json!(checks));
+    }
+    let platform = if cli.android {
+        "android"
+    } else {
+        std::env::consts::OS
+    };
+    if cli.android && matches!(cli.verb, Verb::Start | Verb::Quit) {
+        bail!("launch and close KakaoTalk on the phone");
+    }
+    if let Verb::Send {
+        chat,
+        text,
+        self_chat,
+        ..
+    } = &cli.verb
+    {
+        ensure!(!self_chat || cli.android, "--self requires --android");
+        ensure!(
+            settings.send_enabled,
+            "send is disabled; set send_enabled = true in config.toml"
+        );
+        ensure!(
+            !text.trim().is_empty()
+                && text.encode_utf16().count() <= 4000
+                && !text.chars().any(char::is_control),
+            "send needs one nonempty line of at most 4000 UTF-16 units"
+        );
+        ensure!(!normal(chat).is_empty(), "chat must not be empty");
+    }
+    ensure!(
+        cli.android || !matches!(cli.verb, Verb::Friends | Verb::OpenChats),
+        "friends and open-chats currently require --android"
+    );
+    let adb = if cli.android {
+        Some(android::Device::open(cli.serial.as_deref())?)
+    } else {
+        None
+    };
+    let version = match &adb {
+        Some(d) => d.version(),
+        None => native::version(),
+    };
+    let p = profile(version.as_deref());
+    if adb.is_none() && matches!(cli.verb, Verb::Read { .. } | Verb::Send { .. }) {
+        login::continue_if_needed(p, &store, navigation_idle)?;
+    }
+    match cli.verb {
+        Verb::Status => {
+            let status = if let Some(d) = &adb {
+                d.status()?
+            } else {
+                let windows = native::windows();
+                let locked = native::idle_state().ok().map(|(unlocked, _)| !unlocked);
+                let running = native::running() || windows.as_ref().is_ok_and(|v| !v.is_empty());
+                let win = windows.as_ref().ok();
+                let rooms = win.map(|v| v.iter().filter(|w| is_room(p, &w.title)).count());
+                let login_title = win.is_some_and(|v| {
+                    v.iter().any(|w| {
+                        p.login.contains(&w.title.as_str())
+                            || p.login_sheets.iter().any(|s| w.title.starts_with(s))
+                    })
+                });
+                let login_probe = login::status(p);
+                let login_state = login_probe["login_state"].as_str().unwrap_or("unconfirmed");
+                let login_ui = matches!(
+                    login_state,
+                    "credentials_required"
+                        | "other_device_confirmation_required"
+                        | "device_verification_required"
+                );
+                json!({"running": running, "screen_locked": locked,
+                    "login_window_detected": login_ui || login_title || native::login_required(),
+                    "login_state": login_state,
+                    "window_count": win.map(Vec::len), "open_room_count": rooms,
+                    "window_error": windows.err().map(|e| e.to_string()), "send_layout_known": true,
+                    "send_ready": true})
+            };
+            let mut status = status;
+            status["platform"] = json!(platform);
+            status["version"] = json!(version);
+            if adb.is_none() {
+                let account = account::detect(index_dir, p.main, navigation_idle);
+                let login_sheet = status["login_window_detected"].as_bool() == Some(true);
+                let probe_signed = status["login_state"].as_str() == Some("signed_in");
+                let running = status["running"].as_bool() == Some(true);
+                let known = account["email"].is_string() || account["phone"].is_string();
+                // The login probe outranks the stored-account guess: a sign-in form
+                // is signed out even though the last account is still on disk. With
+                // no probe answer, a running app with a stored account and no login
+                // form is signed in (Windows can be tray-only with no window).
+                status["signed_in"] = if login_sheet {
+                    json!(false)
+                } else if probe_signed {
+                    json!(true)
+                } else if account["source"] == "more_pane" {
+                    json!(true)
+                } else if platform == "windows" && running && known {
+                    json!(true)
+                } else {
+                    Value::Null
+                };
+                status["account"] = account;
+            } else {
+                status["signed_in"] = Value::Null;
+                status["account"] = Value::Null;
+            }
+            out(fmt, &status)?;
+        }
+        Verb::Friends | Verb::OpenChats => {
+            let device = adb.as_ref().context("select Android with --android")?;
+            let result = if matches!(cli.verb, Verb::Friends) {
+                json!({"friends": device.friends()?, "scope": "visible"})
+            } else {
+                json!({"open_chats": device.open_chats()?, "scope": "visible"})
+            };
+            out(fmt, &result)?;
+        }
+        Verb::Index { refresh } => {
+            let android_index = adb
+                .as_ref()
+                .map(|d| index_dir.join(format!("android-{}", digest(d.serial().as_bytes()))));
+            let index_dir = android_index.as_deref().unwrap_or(index_dir);
+            let cached = if refresh {
+                None
+            } else {
+                index::Index::read(index_dir)?
+            };
+            let reused = cached.is_some();
+            let state = match cached {
+                Some(value) => value,
+                None => match &adb {
+                    Some(device) => index::refresh_android(index_dir, device)?,
+                    None => index::refresh(index_dir, p, &settings, navigation_idle)?,
+                },
+            };
+            out(
+                fmt,
+                &json!({"cached": reused, "scanned": state.views(),
+                "chats": state.count(index::Pane::Chat), "friends": state.count(index::Pane::Friend),
+                "open_chats": state.count(index::Pane::OpenChat), "open_windows": state.count(index::Pane::Open)}),
+            )?;
+        }
+        Verb::Chats => {
+            let mut note = None;
+            let (rooms, scope): (BTreeSet<String>, &str) = if let Some(d) = &adb {
+                (d.chats()?.into_iter().collect(), "visible")
+            } else {
+                let windows = native::windows()?;
+                let mut rooms: BTreeSet<_> = windows
+                    .iter()
+                    .filter(|w| is_room(p, &w.title))
+                    .map(|w| w.title.clone())
+                    .collect();
+                let visible = windows
+                    .iter()
+                    .find(|w| {
+                        matches!(
+                            w.title.as_str(),
+                            "카카오톡" | "KakaoTalk" | "채팅" | "Chats"
+                        )
+                    })
+                    .and_then(|w| native::capture(w).ok())
+                    .and_then(|f| {
+                        let result = ocr::native_lines(&f, settings.native_ocr_timeout_ms);
+                        if result.is_none() {
+                            note = Some(ocr::NATIVE_TIMEOUT);
+                        }
+                        result
+                    })
+                    .map(ocr::chat_names)
+                    .unwrap_or_default();
+                let scope = if visible.is_empty() {
+                    "open_windows"
+                } else {
+                    "open_windows_and_visible_rows"
+                };
+                rooms.extend(visible);
+                (rooms, scope)
+            };
+            let mut value = json!({"chats": rooms, "scope": scope});
+            if let Some(note) = note {
+                value["note"] = json!(note);
+            }
+            out(fmt, &value)?;
+        }
+        Verb::Start | Verb::Quit => {
+            native::guard(idle)?;
+            let starting = matches!(cli.verb, Verb::Start);
+            if starting {
+                native::start()?;
+            } else {
+                native::quit()?;
+            }
+            out(
+                fmt,
+                &json!({"requested": if starting { "start" } else { "quit" }}),
+            )?;
+        }
+        Verb::Read {
+            chat,
+            since_last,
+            watch,
+            interval,
+        } => {
+            let chat = normal(&chat);
+            ensure!(!chat.is_empty(), "chat must not be empty");
+            let watch_fmt = if watch && fmt == Format::Json {
+                Format::Jsonl
+            } else {
+                fmt
+            };
+            let scope = adb
+                .as_ref()
+                .map(|d| format!("android:{}", d.serial()))
+                .unwrap_or_else(|| platform.into());
+            let mut frame_hash = None;
+            let mut resolved = None::<String>;
+            let mut room_route = None;
+            let mut last_note = None;
+            let mut first = true;
+            loop {
+                let start = Instant::now();
+                let mut phase = BTreeMap::new();
+                let sample = if let Some(d) = &adb {
+                    let ret = d.read(&chat)?;
+                    phase.insert("uiautomator", start.elapsed().as_millis());
+                    Some((ret, "android-uiautomator", None))
+                } else {
+                    let target = if let Some(title) = &resolved {
+                        read_target(p, &settings, title, native::windows()?)?
+                    } else {
+                        let (window, route, source) =
+                            index::resolve(p, &settings, index_dir, &chat, navigation_idle)?;
+                        resolved = Some(normal(&window.title));
+                        room_route = Some((route, source));
+                        window
+                    };
+                    phase.insert("locate", start.elapsed().as_millis());
+                    let capture_start = Instant::now();
+                    let frame = native::capture(&target)?;
+                    phase.insert("capture", capture_start.elapsed().as_millis());
+                    let hash = digest(frame.as_raw());
+                    if watch && frame_hash.as_ref() == Some(&hash) {
+                        None
+                    } else {
+                        let sample = ocr::read(frame, &target, &settings, p, &mut phase)?;
+                        // No result on timeout: retry this image on the next watch sample.
+                        if !sample.0.is_empty() {
+                            frame_hash = Some(hash);
+                        }
+                        Some(sample)
+                    }
+                };
+                if let Some((mut rows, provider, note)) = sample {
+                    let mut anchor_found = true;
+                    let chat = resolved.as_deref().unwrap_or(&chat);
+                    if since_last || watch {
+                        (rows, anchor_found) = snapshot_new(&dir, &scope, chat, rows)?;
+                    }
+                    if first
+                        || !rows.is_empty()
+                        || !anchor_found
+                        || (note.is_some() && note != last_note)
+                    {
+                        phase.insert("total", start.elapsed().as_millis());
+                        let mut value = json!({"chat": chat, "platform": platform, "provider": provider,
+                            "messages": rows, "count": rows.len(), "timing_ms": phase, "anchor_found": anchor_found});
+                        if let Some(note) = note {
+                            value["note"] = json!(note);
+                        }
+                        if let Some((route, source)) = room_route {
+                            value["room_resolution"] = json!(route);
+                            value["room_match"] = json!(source);
+                        }
+                        out(watch_fmt, &value)?;
+                        if !anchor_found {
+                            bail!(
+                                "previous line is not visible; no new messages emitted and cursor unchanged"
+                            );
+                        }
+                    }
+                    last_note = note;
+                }
+                first = false;
+                if !watch {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(interval));
+            }
+        }
+        Verb::Send {
+            chat,
+            text,
+            self_chat,
+            ..
+        } => {
+            let chat = normal(&chat);
+            if let Some(device) = &adb {
+                let _slot = use_send_slot(&dir, &settings)?;
+                let report = if self_chat {
+                    device.send_self(&chat, &text)?
+                } else {
+                    device.send(&chat, &text)?
+                };
+                return out(
+                    fmt,
+                    &json!({"chat": chat, "text": report.text, "route": report.route,
+                    "appeared": report.appeared, "timing_ms": report.timing_ms}),
+                );
+            }
+            let mut exact = native::windows()?
+                .into_iter()
+                .filter(|w| exact_room(p, &chat, w, false));
+            let w = exact.next().context("open the exact chat before sending")?;
+            ensure!(
+                exact.next().is_none(),
+                "multiple windows have that exact title; refusing to send"
+            );
+            native::guard(idle)?;
+            let _slot = use_send_slot(&dir, &settings)?;
+            native::send(&w, &text, idle)?;
+            out(
+                fmt,
+                &json!({"chat": chat, "enter_dispatched": true, "delivery_verified": false}),
+            )?;
+        }
+        Verb::Doctor | Verb::Keys { .. } | Verb::Login { .. } | Verb::Setup { .. } => {
+            unreachable!()
+        }
+    }
+    Ok(())
+}
+
+/// Report a missing or stopped desktop app instead of returning an empty list.
+fn desktop_ready(verb: &Verb) -> Result<()> {
+    if !matches!(
+        verb,
+        Verb::Chats
+            | Verb::Friends
+            | Verb::OpenChats
+            | Verb::Read { .. }
+            | Verb::Send { .. }
+            | Verb::Index { .. }
+    ) {
+        return Ok(());
+    }
+    if native::running() {
+        return Ok(());
+    }
+    let hint = if adb_attached() {
+        " An Android device is attached; add --android to use it."
+    } else {
+        ""
+    };
+    ensure!(
+        native::installed(),
+        "KakaoTalk is not installed on this computer; install it first{hint}"
+    );
+    anyhow::bail!("KakaoTalk is not running; start it with `kakaocli start`{hint}")
+}
+fn adb_attached() -> bool {
+    std::process::Command::new("adb")
+        .arg("devices")
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| line.ends_with("\tdevice"))
+        })
+        .unwrap_or(false)
+}
+fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(native::VISION_WORKER_ARG))
+    {
+        std::process::exit(native::vision_worker_main().unwrap_or(1));
+    }
+    if let Err(e) = run() {
+        eprintln!("kakaocli: {}", visible_text(&format!("{e:#}")));
+        std::process::exit(1);
+    }
+}

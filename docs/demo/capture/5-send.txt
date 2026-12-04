@@ -1,0 +1,5 @@
+appeared: true
+chat: Fenok
+route: kakao-picker
+text: Hello from kakaocli!
+timing_ms: {"picker":5242,"send":11724,"verify":14015}

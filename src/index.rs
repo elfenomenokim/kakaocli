@@ -1,0 +1,463 @@
+use crate::{
+    Profile, Settings, Window, exact_room, is_room, native, normal, provider, save, state_file,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pane {
+    Open,
+    OpenChat,
+    Chat,
+    Friend,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Room {
+    pub name: String,
+    pub pane: Pane,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Index {
+    rooms: Vec<Room>,
+    recent: BTreeMap<String, u64>,
+    views: Vec<Pane>,
+}
+impl Index {
+    pub fn read(dir: &Path) -> Result<Option<Self>> {
+        if !dir.join("room-index.json").is_file() {
+            return Ok(None);
+        }
+        let mut f = state_file(dir, "room-index.json")?;
+        let mut bytes = Vec::new();
+        (&mut f).take(2 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        ensure!(bytes.len() <= 2 * 1024 * 1024, "room index too large");
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .context("invalid room index; run kakaocli index --refresh")
+    }
+    fn write(&self, dir: &Path) -> Result<()> {
+        let mut f = state_file(dir, "room-index.json")?;
+        save(&mut f, &serde_json::to_string(self)?)
+    }
+    pub fn count(&self, pane: Pane) -> usize {
+        self.rooms.iter().filter(|r| r.pane == pane).count()
+    }
+    pub fn views(&self) -> &[Pane] {
+        &self.views
+    }
+    fn mark_recent(&mut self, dir: &Path, name: &str) -> Result<()> {
+        if !self.rooms.iter().any(|r| normal(&r.name) == normal(name)) {
+            self.rooms.push(Room {
+                name: name.to_owned(),
+                pane: Pane::Open,
+            });
+        }
+        let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        self.recent.insert(normal(name), time);
+        if self.recent.len() > 500
+            && let Some(oldest) = self
+                .recent
+                .iter()
+                .min_by_key(|(_, time)| *time)
+                .map(|(name, _)| name.clone())
+        {
+            self.recent.remove(&oldest);
+        }
+        self.write(dir)
+    }
+}
+
+pub fn refresh(dir: &Path, p: &Profile, settings: &Settings, idle: u64) -> Result<Index> {
+    let windows = native::windows()?;
+    let mut rooms: Vec<_> = windows
+        .iter()
+        .filter(|w| is_room(p, &w.title))
+        .map(|w| Room {
+            name: normal(&w.title),
+            pane: Pane::Open,
+        })
+        .collect();
+    let mut views = vec![Pane::Open];
+    if let Some(main) = windows.iter().find(|w| p.main.contains(&w.title.as_str())) {
+        #[cfg(target_os = "macos")]
+        {
+            let (found, scanned) = native::list_index(main, idle)?;
+            rooms.extend(found);
+            views.extend(scanned);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let (found, scanned) = native::list_index(main, p, idle)?;
+            rooms.extend(found);
+            views.extend(scanned);
+        }
+        let _ = (main, settings, idle);
+    }
+    let previous = Index::read(dir).unwrap_or(None).unwrap_or_default();
+    // A locked/busy desktop can expose only one pane. Retain the prior other pane.
+    rooms.extend(
+        previous
+            .rooms
+            .into_iter()
+            .filter(|room| !views.contains(&room.pane)),
+    );
+    rooms.sort_by(|a, b| a.pane.cmp(&b.pane).then(a.name.cmp(&b.name)));
+    rooms.dedup_by(|a, b| a.pane == b.pane && a.name == b.name);
+    let index = Index {
+        rooms,
+        views,
+        recent: previous.recent,
+    };
+    index.write(dir)?;
+    Ok(index)
+}
+
+pub fn refresh_android(dir: &Path, device: &crate::android::Device) -> Result<Index> {
+    let lists = [
+        (Pane::Chat, device.recent_chats()?),
+        (Pane::Friend, device.friends()?),
+        (Pane::OpenChat, device.open_chats()?),
+    ];
+    let index = Index {
+        views: lists.iter().map(|(pane, _)| *pane).collect(),
+        rooms: lists
+            .into_iter()
+            .flat_map(|(pane, names)| names.into_iter().map(move |name| Room { name, pane }))
+            .collect(),
+        recent: BTreeMap::new(),
+    };
+    index.write(dir)?;
+    Ok(index)
+}
+
+const INITIAL: [char; 19] = [
+    'ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ',
+    'ㅌ', 'ㅍ', 'ㅎ',
+];
+
+fn initials(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| {
+            let u = c as u32;
+            if (0xac00..=0xd7a3).contains(&u) {
+                INITIAL[((u - 0xac00) / 588) as usize]
+            } else if (0x1100..=0x1112).contains(&u) {
+                INITIAL[(u - 0x1100) as usize]
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn rank(name: &str, query: &str) -> u8 {
+    if normal(name) == query {
+        return 4;
+    }
+    let name = normal(name).to_lowercase();
+    let q = query.to_lowercase();
+    if name.starts_with(&q) {
+        return 3;
+    }
+    if name.contains(&q) {
+        return 2;
+    }
+    let q = initials(&q);
+    if !q.is_empty() && q.chars().all(|c| INITIAL.contains(&c)) && initials(&name).contains(&q) {
+        return 1;
+    }
+    0
+}
+
+fn choose<'a>(
+    index: &'a Index,
+    query: &str,
+    settings: &Settings,
+) -> Result<Option<(&'a Room, &'static str)>> {
+    // Same display name on multiple surfaces is one candidate, preferring existing chats.
+    let mut by_name = BTreeMap::<String, &Room>::new();
+    for r in &index.rooms {
+        by_name
+            .entry(normal(&r.name))
+            .and_modify(|old| {
+                if r.pane < old.pane {
+                    *old = r;
+                }
+            })
+            .or_insert(r);
+    }
+    let mut candidates: Vec<_> = by_name
+        .into_iter()
+        .filter_map(|(name, r)| {
+            let score = rank(&name, query);
+            (score > 0).then(|| (r, score, *index.recent.get(&name).unwrap_or(&0)))
+        })
+        .collect();
+    candidates.sort_by_key(|(_, score, recent)| std::cmp::Reverse((*score, *recent)));
+    let Some((first, score, recent)) = candidates.first().copied() else {
+        return Ok(None);
+    };
+    let tied: Vec<_> = candidates
+        .into_iter()
+        .filter(|(_, s, r)| *s == score && *r == recent)
+        .map(|(entry, _, _)| entry)
+        .collect();
+    if tied.len() == 1 {
+        return Ok(Some((first, if score == 4 { "exact" } else { "local" })));
+    }
+    if tied.len() <= 4 {
+        let ids = ["0", "1", "2", "3"];
+        let mut options = ids[..tied.len()].to_vec();
+        options.push("unknown");
+        // Only anonymous match/placement evidence leaves the device, never roster names or the query.
+        let query_initials = initials(&query.to_lowercase());
+        let state: Vec<_> = tied
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let pattern = initials(&r.name.to_lowercase());
+                json!({
+                    "id":ids[i], "surface":r.pane, "match":score,
+                    "starts_at_first_initial":pattern.starts_with(&query_initials),
+                    "full_initial_match":pattern == query_initials
+                })
+            })
+            .collect();
+        if let Some((choice, source)) = provider::decision(
+            settings,
+            json!(state),
+            "Disambiguate room selection using match placement. Prefer a full initial match, then a first-initial match. If evidence does not distinguish candidates, choose unknown. Do not guess.",
+            &options,
+        ) && let Ok(i) = choice.parse::<usize>()
+        {
+            return Ok(tied.get(i).map(|&r| (r, source)));
+        }
+    }
+    bail!(
+        "ambiguous chat; use an exact name: {}",
+        tied.iter()
+            .take(8)
+            .map(|r| crate::visible_text(&r.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn romanize(token: &str) -> String {
+    const ONSET: [&str; 19] = [
+        "g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t",
+        "p", "h",
+    ];
+    const VOWEL: [&str; 21] = [
+        "a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo",
+        "we", "wi", "yu", "eu", "ui", "i",
+    ];
+    const END: [&str; 28] = [
+        "", "k", "k", "k", "n", "n", "n", "t", "l", "k", "m", "l", "l", "l", "p", "l", "m", "p",
+        "p", "t", "t", "ng", "t", "t", "k", "t", "p", "t",
+    ];
+    let mut out = String::new();
+    for c in token.chars() {
+        let u = c as usize;
+        if (0xac00..=0xd7a3).contains(&u) {
+            let s = u - 0xac00;
+            out.push_str(ONSET[s / 588]);
+            out.push_str(VOWEL[s / 28 % 21]);
+            out.push_str(END[s % 28]);
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+// After an exact/substring/initials miss, send only shortlist features, not names or the search.
+fn semantic_miss<'a>(
+    index: &'a Index,
+    query: &str,
+    settings: &Settings,
+) -> Option<(&'a Room, &'static str)> {
+    let tokens: Vec<_> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| s.chars().count() >= 2)
+        .map(|s| (s.to_lowercase(), romanize(s)))
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut shortlist: Vec<_> = index
+        .rooms
+        .iter()
+        .filter_map(|r| {
+            if !seen.insert(&r.name) {
+                return None;
+            }
+            let words: Vec<_> = r
+                .name
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .map(|s| (s.to_lowercase(), romanize(s)))
+                .collect();
+            let direct = tokens
+                .iter()
+                .filter(|(q, _)| words.iter().any(|(w, _)| w.starts_with(q)))
+                .count();
+            let phonetic = tokens
+                .iter()
+                .filter(|(q, p)| {
+                    !words.iter().any(|(w, _)| w.starts_with(q))
+                        && words.iter().any(|(_, w)| w.starts_with(p))
+                })
+                .count();
+            (direct + phonetic > 0).then_some((r, direct, phonetic))
+        })
+        .collect();
+    shortlist.sort_by_key(|(_, d, p)| std::cmp::Reverse((d + p, *d)));
+    let ids = ["0", "1", "2", "3"];
+    let full_match_count = shortlist
+        .iter()
+        .filter(|(_, d, p)| d + p == tokens.len())
+        .count();
+    if full_match_count != 1 {
+        return None;
+    }
+    shortlist.truncate(ids.len());
+    let evidence: Vec<_> = shortlist
+        .iter()
+        .enumerate()
+        .map(|(i, (r, d, p))| {
+            json!({
+                "id": ids[i], "query_token_count": tokens.len(), "direct_prefix_matches": d,
+                "korean_romanized_prefix_matches": p, "all_query_tokens_match": d + p == tokens.len(), "surface": r.pane
+            })
+        })
+        .collect();
+    let mut choices = ids[..evidence.len()].to_vec();
+    choices.push("unknown");
+    let (choice, source) = provider::decision(
+        settings,
+        json!({"candidates": evidence, "full_match_count": full_match_count}),
+        "Choose the single room whose verified all_query_tokens_match is true. Both spelling and Korean romanization count as verified matches. This step matches a search alias and does not require the exact display title. Choose unknown only when no candidate fully and uniquely matches.",
+        &choices,
+    )?;
+    let (room, d, p) = shortlist.get(choice.parse::<usize>().ok()?)?;
+    (d + p == tokens.len()).then_some((*room, source))
+}
+
+pub fn resolve(
+    p: &Profile,
+    settings: &Settings,
+    dir: &Path,
+    query: &str,
+    idle: u64,
+) -> Result<(Window, &'static str, &'static str)> {
+    let query = normal(query);
+    ensure!(!query.is_empty(), "chat must not be empty");
+    let windows = native::windows()?;
+    if windows.iter().any(|w| exact_room(p, &query, w, true)) {
+        let target = crate::read_target(p, settings, &query, windows)?;
+        if let Ok(Some(mut index)) = Index::read(dir) {
+            let _ = index.mark_recent(dir, &query);
+        }
+        return Ok((target, "open_exact", "exact"));
+    }
+    let mut index = Index::read(dir)?;
+    let cached = index
+        .as_ref()
+        .map(|state| choose(state, &query, settings))
+        .transpose()?
+        .flatten()
+        .or_else(|| {
+            index
+                .as_ref()
+                .and_then(|state| semantic_miss(state, &query, settings))
+        })
+        .map(|(room, source)| (room.clone(), source));
+    let (target, source, open_idle) = if let Some((room, source)) = cached {
+        (room, source, idle)
+    } else {
+        let updated = refresh(dir, p, settings, idle)?;
+        let (room, source) = choose(&updated, &query, settings)?
+            .or_else(|| {
+                index
+                    .as_ref()
+                    .is_none_or(|state| state.rooms != updated.rooms)
+                    .then(|| semantic_miss(&updated, &query, settings))
+                    .flatten()
+            })
+            .map(|(room, source)| (room.clone(), source))
+            .unwrap_or((
+                Room {
+                    name: query.clone(),
+                    pane: Pane::Chat,
+                },
+                "exact_search",
+            ));
+        // Windows's guarded tab clicks count as input. Keep the same guarded operation
+        // for the subsequent open, but do not weaken the next command's idle check.
+        let open_idle = if cfg!(windows)
+            && updated.views.contains(&Pane::Chat)
+            && updated.views.contains(&Pane::Friend)
+        {
+            0
+        } else {
+            idle
+        };
+        index = Some(updated);
+        (room, source, open_idle)
+    };
+    let windows = native::windows()?;
+    if windows.iter().any(|w| exact_room(p, &target.name, w, true)) {
+        if let Some(index) = &mut index {
+            let _ = index.mark_recent(dir, &target.name);
+        }
+        return Ok((
+            crate::read_target(p, settings, &target.name, windows)?,
+            "open_index_match",
+            source,
+        ));
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let main = windows
+            .iter()
+            .find(|w| p.main.contains(&w.title.as_str()))
+            .context("KakaoTalk main window is not open")?;
+        let opened = native::open_indexed(main, p, &target, open_idle)?;
+        if let Some(index) = &mut index {
+            let _ = index.mark_recent(dir, &target.name);
+        }
+        Ok((
+            opened,
+            if target.pane == Pane::Friend {
+                "friend_list"
+            } else {
+                "chat_list"
+            },
+            source,
+        ))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (index, open_idle);
+        bail!(
+            "open the exact room in KakaoTalk first: {}",
+            crate::visible_text(&target.name)
+        )
+    }
+}

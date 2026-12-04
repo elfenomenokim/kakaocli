@@ -1,0 +1,6 @@
+/target/
+!/Cargo.lock
+key-gemini
+key-jev
+.key-*.part
+room-index.json

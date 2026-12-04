@@ -1,0 +1,15 @@
+---
+config:
+  flowchart:
+    htmlLabels: false
+---
+flowchart TD
+  A[kakaocli 명령] --> B{플랫폼}
+  B -->|macOS / Windows| C[창 캡처<br/>ScreenCaptureKit<br/>PrintWindow]
+  B -->|--android| D[adb uiautomator<br/>UI 노드<br/>+ 스크린샷]
+  C --> E[OCR 체인<br/>Apple Vision<br/>RapidOCR / Gemini]
+  D --> F[방 확인<br/>정확 / 접두<br/>초성 / Jev<br/>Gemini Decision]
+  E --> F
+  F --> G[초안 가드<br/>정확한 방<br/>빈 입력창<br/>유휴 + 잠금 해제]
+  G --> H[보내기<br/>검증된 붙여넣기<br/>공유 선택기]
+  H --> I[읽어 확인 보고<br/>enter_dispatched<br/>appeared]

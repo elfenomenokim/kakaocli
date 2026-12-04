@@ -1,0 +1,20 @@
+platform: macos aarch64
+desktop: no installed KakaoTalk
+screen_recording: granted
+accessibility: granted
+native OCR: yes
+RapidOCR: available
+android: adb=yes devices=<phone>:5555
+config: /tmp/kakaocli-demo-home/.config/kakaocli/config.toml (exists)
+keys: gemini=- jev=- kakao=-
+current: send_enabled=true agent_only=false idle_seconds=120
+
+proposed config (/tmp/kakaocli-demo-home/.config/kakaocli/config.toml):
+send_enabled = true
+idle_seconds = 120
+agent_only = false
+native_ocr_timeout_ms = 2000
+send_interval_seconds = 1
+send_burst = 20
+rapidocr_enabled = true
+# android_serial = '<phone>:5555'

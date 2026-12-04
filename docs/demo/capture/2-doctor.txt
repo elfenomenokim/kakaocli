@@ -1,0 +1,19 @@
+accessibility: true
+agent_only: false
+android_read_order: ["android-uiautomator","apple-vision"]
+config: /tmp/kakaocli-demo-home/.config/kakaocli/config.toml
+idle_seconds: 120
+idle_seconds_observed: 38362.502154333
+login: {"android":"unconfirmed","desktop":{"instruction":"","login_state":"not_running","signed_in":false}}
+native_ocr: present — on-device Korean and English Apple Vision OCR
+native_ocr_timeout_ms: 2000
+ocr_order: ["apple-vision","rapidocr-onnx"]
+platform: macos
+adb: present — read the visible Android KakaoTalk UI without OCR
+gemini_decision: absent — read-only decisions when Jev is unavailable
+gemini_ocr: absent — conversation OCR; sends a cropped conversation image
+jev: absent — ambiguous read-only room selection and sender side
+rapidocr_onnx: present — native Korean PP-OCR; downloads verified models on first use
+screen_recording: true
+send_enabled: true
+unlocked_interactive_desktop: true

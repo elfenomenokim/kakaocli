@@ -1,0 +1,40 @@
+name: Feature request
+description: A capability the CLI does not have today.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        kakaocli reads the visible UI of the app you are signed into. Requests for
+        chat history, server-side access, or automation against accounts you do not
+        own are out of scope, and that is worth knowing before you write it up.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you cannot do with the current commands, and the command you wish existed.
+    validations:
+      required: true
+  - type: textarea
+    id: workaround
+    attributes:
+      label: What you do now
+      description: The steps or scripts you use to work around it, if any.
+      render: sh
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which area does this touch
+      options:
+        - read / OCR
+        - send
+        - index / room matching
+        - login / account
+        - Android
+        - providers / keys
+        - setup / config
+        - something else
+    validations:
+      required: true
