@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 `MAJOR.MINOR.PATCH`.
 
+## [0.1.2] - 2026-12-05
+
+### Changed
+
+- Documentation-only release so the crates.io page shows the rewritten README:
+  per-platform install, quick start, send-guard table, tested/untested device
+  table (now including the Galaxy Z Fold4 cover and main panels), FAQ and limits.
+  No code changes; the v0.1.1 release binaries remain current.
+
 ## [0.1.1] - 2026-12-05
 
 ### Fixed
