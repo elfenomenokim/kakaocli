@@ -24,8 +24,9 @@ cargo test --locked
 ```
 
 Windows builds need the MSVC C++ build tools; bundle the ONNX Runtime DLLs per the
-README's Install section to exercise RapidOCR. There are no unit tests yet — the build
-on your platform is the current bar, and `cargo test` keeps the door open for them.
+README's Install section to exercise RapidOCR. `cargo test --locked` runs the unit tests,
+which do not drive a live KakaoTalk — so also build on your platform and run the
+changed path on a real device.
 
 ## What a good patch has
 

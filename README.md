@@ -4,215 +4,99 @@
 
 # kakaocli
 
-An unofficial CLI that reads and sends messages in the KakaoTalk app you are signed into, on your own Android phone, Mac or Windows PC.
+**Read and send KakaoTalk messages from your terminal — in the app you already use, on the Mac, Windows PC or Android phone you already own.**
 
-[한국어](README.ko.md) · Rust 1.89+
+[한국어](README.ko.md) · Rust 1.89+ · Unofficial
 
 [![crates.io](https://img.shields.io/crates/v/kakaocli)](https://crates.io/crates/kakaocli) [![license](https://img.shields.io/github/license/elfenomenokim/kakaocli)](LICENSE)
 
-[What it can do](#what-it-can-do) · [Pick your setup](#pick-your-setup) · [Install](#install) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Reference](#reference)
+[What you get](#what-you-get) · [Safety](#safety-what-it-does-and-does-not-touch) · [Install](#install) · [Quick start](#quick-start) · [Commands](#commands) · [Where it works](#where-it-works) · [FAQ](#faq)
 
 </div>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/elfenomenokim/kakaocli/main/docs/demo/demo-dark.gif">
-    <img src="https://raw.githubusercontent.com/elfenomenokim/kakaocli/main/docs/demo/demo-light.gif" width="900" alt="Terminal demo: kakaocli setup --check, doctor, chats, read and a verified send to the test account's own self chat on an Android tablet">
+    <img src="https://raw.githubusercontent.com/elfenomenokim/kakaocli/main/docs/demo/demo-light.gif" width="900" alt="Feature demo: kakaocli setup --check, doctor, chats, read, a verified send to the test account's own self chat, and the supported platforms">
   </picture>
 </p>
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/elfenomenokim/kakaocli/main/docs/demo/send.gif" width="300" alt="The tablet's own screen while kakaocli --android send delivers the message into the self chat">
   <br>
-  <em>The same send on the device screen: the message lands in KakaoTalk.</em>
+  <em>The same send, seen on the device screen: the message lands in KakaoTalk.</em>
 </p>
 
-kakaocli drives the real KakaoTalk app on your own device: it reads the visible window with
-on-device OCR or Android UI automation, and sends only after verifying the exact room and an
-empty composer. It does not touch Kakao's servers, protocol, credentials or history files.
-Every feature works with no account, key or download beyond the app itself; optional
-providers only make it better.
+kakaocli opens nothing new on your phone or computer. It looks at the KakaoTalk app you are
+already signed into — through on-device OCR on a desktop, or Android UI automation over
+adb — and, if you allow it, types into the exact room you named. One command, one answer,
+JSON if you want it, so a script, a cron job or an AI agent can read your own chats without
+anyone sharing a password.
 
-## Why this exists
+## What you get
 
-KakaoTalk has no official API for personal messages. The alternatives are a rooted phone, a
-bot account, or a service that uploads your chat. kakaocli takes the boring route: it looks
-at the app you already run, the way you do, and it can miss lines or misread a timestamp —
-it says so in its output instead of guessing.
+- **Read a room from the terminal.** `kakaocli read --chat "Project team"` prints the visible messages as text, JSON or a JSONL stream (`--watch`, `--since-last` give you only what is new).
+- **Send a message, guarded.** Off by default. When you turn it on, every send is tied to the exact room, rate-limited, and refused when anything looks unsafe (see [Safety](#safety-what-it-does-and-does-not-touch)).
+- **Find rooms the way you think of them.** Exact name, prefix, substring or Korean initial consonants (`ㅎㄱㄷ`), from a local name index. Ambiguous? It stops and lists candidates; it never guesses a recipient.
+- **Works on the device you have.** Android phone/tablet over adb, a Mac, or a Windows PC — each independent, no account, API key or cloud service required.
+- **Tells you when it is unsure.** Times and senders come back `null` rather than invented; `doctor` says exactly which permission or engine is missing.
 
-| | KakaoTalk on a 2nd PC | Phone-mirroring tools | kakaocli |
-|---|---|---|---|
-| Reads one chat, not your whole screen | ✓ | ✗ | ✓ |
-| Keeps no message history | ✓ | varies | ✓ |
-| Works on the phone you carry | ✗ (one desktop login) | ✓ | ✓ |
-| Scriptable (JSON/JSONL output) | ✗ | ✗ | ✓ |
+## Safety: what it does and does not touch
 
-## What it can do
+**It does not:** log in to Kakao's servers, speak Kakao's protocol, read or copy chat-history files, or bypass the app. (KakaoTalk itself still talks to Kakao as usual.) It sees what a person looking at the window would see.
 
-| Command | What it does | macOS | Windows | Android |
-|---|---|:-:|:-:|:-:|
-| `chats` | List the rooms on the Chats tab, newest first | ✓ | ✓ | ✓ |
-| `read --chat NAME` | Print the visible messages of one room as `[time] sender: text` | ✓ | ✓ | ✓ |
-| `read --watch` | Keep reading and print only new messages (`--interval`, default 5 s) | ✓ | ✓ | ✓ |
-| `read --since-last` | Print only what arrived since the previous read of that room | ✓ | ✓ | ✓ |
-| `send --chat NAME --text TEXT` | Send one message, then read the room back to confirm it landed | ✓ | ✓ | ✓ |
-| `send --dry-run` | Show what would be sent without touching KakaoTalk or the clipboard | ✓ | ✓ | ✓ |
-| `send --self` | Send to your own self chat through the Android share picker | | | ✓ |
-| `friends` | List friends on the Friends tab | | | ✓ |
-| `open-chats` | List the Open Chat rooms you joined | | | ✓ |
-| `index [--refresh]` | Cache room and friend names locally so `--chat` resolves fast and fuzzy | ✓ | ✓ | ✓ |
-| `status` | Running, signed in, screen locked, account and app version | ✓ | ✓ | ✓ |
-| `login` | Sign the desktop app in with your stored ID/password, or wait for phone approval (`--wait-seconds`, `--confirm-logout`) | ✓ | ✓ | |
-| `start` / `quit` | Open or close the desktop app | ✓ | ✓ | |
-| `doctor` | Permissions, OCR engines, adb devices and which optional providers are present | ✓ | ✓ | ✓ |
-| `setup [--check] [--yes]` | Detect this machine and write a first-run config, asking only what applies | ✓ | ✓ | ✓ |
-| `keys set\|list\|remove gemini\|jev\|kakao` | Store optional keys in the OS credential store; `list` shows sources, never values | ✓ | ✓ | ✓ |
+**It does:**
 
-Every command takes `--json` (or `--format json|jsonl`) for scripts, `--android --serial SERIAL` to target a phone, and `--config` for another config file.
+- **Read only the visible conversation** of the one KakaoTalk window it was asked about.
+- **Refuse to send** until you set `send_enabled = true` in your config. `--dry-run` shows what would be sent without touching the app or the clipboard.
+- **Verify before it types.** Desktop: the exact room window must be the one named and the message field must be empty (it will not overwrite an unsent draft); the text is read back from the field before Enter. Android: the room must be an exact title row in Kakao's own share picker. All platforms: a cross-invocation rate limit, and on desktop an idle and unlocked-screen guard so it never types while you are using the machine.
+- **Never claim delivery it did not see.** A desktop send reports `enter_dispatched: true, delivery_verified: false`; an Android send reports `appeared` after reading the room back. Read the room afterwards if it matters.
+- **Keep secrets out of output.** Optional keys live in the OS credential store (or an owner-only file); `keys list` and `doctor` print where a key comes from, never the key.
+- **Stay local by default.** Optional cloud helpers (Gemini, Jev) are off until you add a key. Gemini transcription, if you enable it, uploads a cropped image of the conversation to Google; tie-break helpers receive only anonymous match features, never room names or message text.
 
-**Finding the right room.** `--chat` is matched exactly first, then by prefix and Korean initial consonants (초성) against the local index, then, only when the name is still ambiguous, by Jev or Gemini Decision if you configured one. Without any provider, an ambiguous name stops with the candidates instead of guessing.
-
-**Reading.** On Android the text comes from the UI tree. On a desktop the window is captured and read by on-device OCR: Apple Vision then RapidOCR on macOS, RapidOCR then the Windows OCR engine on Windows; Gemini is used first only when you set a key. Sender names, times and date dividers are separated from the message text.
-
-**Sending safely.** Sends are off until `send_enabled = true`. Each send checks that the exact room is open, that the input box is empty (an unsent draft stops it), that nobody used the PC within `idle_seconds`, and that the screen is unlocked; it never overwrites a rich clipboard, types the text, presses Enter and reads the room back. `send_interval_seconds` and `send_burst` rate-limit bursts. KakaoTalk keeps only one PC signed in at a time, so signing in on one computer signs out the previous one.
-
-## Pick your setup
-
-One person has only a phone, another only a Mac, another only a Windows PC. Each path is
-self-contained: install, permissions, what works and what does not. Using several devices?
-Follow each device's path — every install is independent, with its own config and its own
-`send_enabled` switch, and nothing syncs between them.
-
-### A. Android only — phone plus any computer with adb, no PC KakaoTalk
-
-The CLI runs on the computer and reads the phone over adb; nothing is installed on the phone.
-
-1. Install [Android platform tools](https://developer.android.com/tools/releases/platform-tools)
-   and kakaocli (see [Install](#install)).
-2. On the phone: **Developer options → USB debugging**, connect, authorize the computer
-   (`adb devices` must say `device`, not `unauthorized`). Wireless: `adb pair`, then
-   `adb connect`. Unlock the phone and open KakaoTalk yourself — the CLI never unlocks it.
-3. Works: read the visible chat, list chats/friends/joined Open Chats, index, open a room by
-   name, send through the app's own share picker. Does not: read chat history, run with the
-   screen off, sign you in.
-
-### B. Mac only — macOS 14 or later
-
-1. Install the macOS build (see [Install](#install)). Grant the launching terminal
-   **Privacy & Security → Screen & System Audio Recording** (reads) and **Accessibility**
-   (input), and restart the terminal when macOS asks.
-2. Works: read with Apple Vision OCR (offline, no key), index Chats and Friends, open closed
-   rooms by exact name, login assist, verified sends. Does not: scan the separate Open Chat
-   tab. Intel builds have no RapidOCR (Vision still covers reads).
-
-### C. Windows only — Windows 10/11 x64
-
-1. Unzip the Windows build to `%LOCALAPPDATA%\kakaocli\` (see [Install](#install)). The zip
-   carries `kakaocli.exe` and the official Microsoft ONNX Runtime DLLs for local OCR.
-   SmartScreen warns about unsigned builds. Install the Korean OCR language capability if
-   `doctor` reports it absent.
-2. Works: read with RapidOCR or Windows.Media.Ocr (both offline), index Chats and Friends,
-   open a closed room whose exact row is visible, login assist, verified sends. Does not:
-   scan the separate Open Chat tab. Versions without a known layout are read-only (verified
-   against KakaoTalk 26.10.0.5364).
-
-### D. A mix — phone plus one or more computers
-
-Follow path A for the phone and B or C for each computer. Each device gets its own
-`config.toml`, index cache and send switch; `kakaocli status` on each device shows which
-account is signed in there. Reads never cross devices: a chat open on the phone is read with
-`--android`, a chat on the Mac with the plain command.
+Details: [Privacy](#privacy), [Limits](#limits), [SECURITY.md](SECURITY.md).
 
 ## Install
 
-Prebuilt binaries are on the [v0.1.0 release](../../releases/tag/v0.1.0) page. Only the
-platforms below were actually run; everything else is build-from-source.
+Pick one. Releases are on the [v0.1.1 page](../../releases/tag/v0.1.1); checksums for every file are in `SHA256SUMS.txt` there.
 
-With a Rust toolchain (macOS, Linux):
+| You use | Install |
+|---|---|
+| **macOS** (Apple silicon or Intel, one universal binary) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.1/kakaocli-0.1.1-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
+| **Windows x64** | Download [kakaocli-0.1.1-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.1/kakaocli-0.1.1-windows-x64.zip) and unzip to `%LOCALAPPDATA%\kakaocli\`. It carries the official Microsoft ONNX Runtime DLLs for local OCR. |
+| **Any OS with Rust** (Android path on Linux) | `cargo install kakaocli` (Rust 1.89+). On Windows prefer the zip: it bundles the DLLs RapidOCR needs. |
+| **From source** | `cargo build --release --locked`. Windows also needs the MSVC C++ build tools and `onnxruntime.dll` + `onnxruntime_providers_shared.dll` from the [Microsoft.ML.OnnxRuntime 1.26.0 NuGet package](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.26.0) (package SHA-256 `50cc3772668f04b8373ad65a36793f94699bc4e818f6e691fc68f1578c38ce42`) beside the exe; include the package license if you redistribute them. |
 
-```sh
-cargo install kakaocli
-```
+Android needs [Android platform tools](https://developer.android.com/tools/releases/platform-tools) (`adb`) on the computer that runs kakaocli; nothing is installed on the phone.
 
-On Windows use the release zip below: it carries the ONNX Runtime DLLs that RapidOCR needs.
-
-### macOS (Apple silicon and Intel, universal)
-
-```sh
-curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.0/kakaocli-0.1.0-macos-universal.tar.gz | tar xz
-mv kakaocli ~/.local/bin/
-```
-
-### Windows x64
-
-Download [kakaocli-0.1.0-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.0/kakaocli-0.1.0-windows-x64.zip)
-and unzip it to `%LOCALAPPDATA%\kakaocli\`. The zip carries the official ONNX Runtime DLLs
-and their license; without the DLLs every read engine except RapidOCR still works.
-
-Checksums for every asset are in `SHA256SUMS.txt` on the release page.
-
-### Build from source
-
-Rust 1.89+ (`cargo build --release --locked`). Windows also needs the MSVC C++ build tools;
-bundle `onnxruntime.dll` and `onnxruntime_providers_shared.dll` from the
-[Microsoft.ML.OnnxRuntime 1.26.0 NuGet package](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.26.0)
-beside the exe (package SHA-256 `50cc3772668f04b8373ad65a36793f94699bc4e818f6e691fc68f1578c38ce42`),
-and include the package license when redistributing them.
+Which builds were actually run is listed in [Where it works](#where-it-works). Anything not listed there is built, not tested.
 
 ## Quick start
 
-Output below is from a real run against an Android tablet (paths shortened). First run
-`kakaocli setup` to detect the machine and write `config.toml` from your own answers;
-`--check` prints the detection without writing.
+`kakaocli setup` detects your machine and writes a `config.toml` from your answers (`--check` only prints what it found).
+
+### Android phone or tablet
+
+1. On the device: **Developer options → USB debugging**, connect it, and allow the computer. `adb devices` must show `device`, not `unauthorized`. (Wireless works too: `adb pair`, `adb connect`.)
+2. Run:
 
 ```console
-$ kakaocli setup --check
-platform: macos aarch64
-desktop: no installed KakaoTalk
-native OCR: yes
-RapidOCR: available
-android: adb=yes devices=<phone>:5555
-keys: gemini=- jev=- kakao=-
-current: send_enabled=false agent_only=false idle_seconds=120
-
-$ kakaocli doctor
-platform: macos
-ocr_order: ["apple-vision","rapidocr-onnx"]
-send_enabled: false
-gemini_ocr: absent — conversation OCR; sends a cropped conversation image
-...
-```
-
-Desktop (Mac or Windows): sign in once, then cache names and read.
-
-```sh
-kakaocli keys set kakao     # prompts for your Kakao ID and password without echo
-kakaocli login              # completes sign-in; approve the phone prompt if asked
-kakaocli index --refresh    # caches room and friend names locally
-kakaocli chats
-kakaocli read --chat "Example chat" --json
-kakaocli send --chat "Example chat" --text "Hello" --dry-run
-```
-
-Android: the same verbs with `--android` (and `--serial` when several devices are attached).
-No `login` — you sign in on the phone itself.
-
-```console
+$ kakaocli setup
 $ kakaocli --android chats
 Fenok
 IBK기업은행
-LG유플러스 만족도조사
 롯데잇츠
-카카오계정
-카카오톡 지갑
-페오펫
+...
 
 $ kakaocli --android read --chat "Fenok"
 오후 4:02 me: kakaocli 데모 준비 중
 오후 4:02 me: Hello from kakaocli!
-오후 4:03 me: 이 채팅은 CLI가 읽고 씁니다
 ...
+```
 
+3. To send, set `send_enabled = true` in the config, try `--dry-run`, then message **your own self chat** first:
+
+```console
 $ kakaocli --android send --self --chat "Fenok" --text "Hello from kakaocli!"
 chat: Fenok
 text: Hello from kakaocli!
@@ -220,9 +104,49 @@ route: kakao-picker
 appeared: true
 ```
 
-Sends stay disabled until `send_enabled = true` in the config. Try `--dry-run`, then your
-self-chat, before messaging anyone else. `read --watch --since-last` streams new lines as
-JSONL. `status` shows the app version and which account is signed in on that device.
+Use `--serial SERIAL` (or `ANDROID_SERIAL`) when several devices are attached. No `login` step: you sign in on the phone yourself.
+
+### Mac or Windows PC
+
+1. Sign in to the KakaoTalk desktop app. **macOS:** allow your terminal under *Privacy & Security → Screen & System Audio Recording* and *Accessibility*, then reopen it. **Windows:** if `doctor` says the Korean OCR capability is absent, install it.
+2. Run:
+
+```sh
+kakaocli setup
+kakaocli doctor                       # every line should answer without an error
+kakaocli index --refresh              # cache room and friend names locally
+kakaocli chats
+kakaocli read --chat "Example chat" --json
+kakaocli send --chat "Example chat" --text "Hello" --dry-run
+```
+
+If the app is signed out, `kakaocli login` can fill the app's own login window from an ID and password you stored with `kakaocli keys set kakao`, and waits for the phone approval if Kakao asks. Signing in on a computer signs out Kakao's previous PC session (Kakao's rule); `login --confirm-logout` accepts that prompt and nothing else.
+
+## Commands
+
+| Command | What it does | macOS | Windows | Android |
+|---|---|:-:|:-:|:-:|
+| `chats` | List rooms (desktop: open windows plus visible Chats-tab rows; Android: visible rows) | ✓ | ✓ | ✓ |
+| `read --chat NAME` | Print the visible messages as `time sender: text` (`--:--` / `?` when unknown) | ✓ | ✓ | ✓ |
+| `read --watch` | Keep reading and print only new messages (`--interval`, 5 s minimum and default) | ✓ | ✓ | ✓ |
+| `read --since-last` | Only what arrived since the previous read of that room | ✓ | ✓ | ✓ |
+| `send --chat NAME --text TEXT` | Send one line, guarded (one non-empty line, at most 4000 UTF-16 units, no control characters) | ✓ | ✓ | ✓ |
+| `send --dry-run` | Show what would be sent; touch nothing | ✓ | ✓ | ✓ |
+| `send --self` | Same share-picker route, for your own self chat (requires `--android`) | | | ✓ |
+| `friends` / `open-chats` | List visible friends / joined Open Chat rooms | | | ✓ |
+| `index [--refresh]` | Cache room and friend names locally so `--chat` resolves fast and fuzzy | ✓ | ✓ | ✓ |
+| `status` | Running, signed in, screen locked, account, app version | ✓ | ✓ | ✓ |
+| `login` | Inspect or complete desktop sign-in (`--wait-seconds`, `--confirm-logout`) | ✓ | ✓ | |
+| `start` / `quit` | Open or close the desktop app | ✓ | ✓ | |
+| `doctor` | Permissions, OCR engines, adb devices, which optional providers are present | ✓ | ✓ | ✓ |
+| `setup [--check] [--yes]` | Detect this machine, write a first-run config asking only what applies | ✓ | ✓ | ✓ |
+| `keys set\|list\|remove gemini\|jev\|kakao` | Store optional keys in the OS credential store | ✓ | ✓ | ✓ |
+
+Every command takes `--json` (or `--format json|jsonl`), `--android [--serial SERIAL]` and `--config FILE`.
+
+**Finding the right room.** `--chat` is matched exactly first, then by prefix, substring and Korean initial consonants (초성) against the local index. If several rooms tie and you configured Jev or Gemini Decision, it asks that helper to pick (anonymous features only); otherwise it stops with the candidates. On a desktop, a room that is not open is opened from the Chats or Friends list by its indexed name.
+
+**How it reads.** Android: the UI tree first (screenshot OCR only as a fallback). Desktop: one window capture, then on-device OCR — Apple Vision then RapidOCR on macOS, RapidOCR then Windows.Media.Ocr on Windows (Gemini first only if you set a key). Sender names, times and date dividers are separated from message text.
 
 ## How it works
 
@@ -231,57 +155,85 @@ JSONL. `status` shows the app version and which account is signed in on that dev
   <img src="https://raw.githubusercontent.com/elfenomenokim/kakaocli/main/docs/diagrams/command-flow.light.svg" alt="Flow: a command picks the platform, captures the window or dumps UI nodes, runs the OCR chain, resolves the room, passes the draft guard, sends, and reports the read-back">
 </picture>
 
-Every send passes the same guard chain: the exact room must verify, the composer must be
-empty and focused, the pasted text is read back before Enter, a rate limit spans CLI
-invocations, and an idle/unlocked check keeps the CLI from typing while a person uses the
-machine. `enter_dispatched` / `appeared` are read-backs, not delivery confirmations.
+What each platform checks before it sends:
 
-## Measured on our own devices
+| Check | macOS | Windows | Android |
+|---|:-:|:-:|:-:|
+| `send_enabled = true` | ✓ | ✓ | ✓ |
+| Exact room (title) | window title | window title | exact row in Kakao's share picker |
+| Message field empty | ✓ | ✓ | n/a (picker route) |
+| Text verified before Enter | field value read back | paste read back, clipboard restored | n/a |
+| Clipboard | not used (types keys) | pasted then restored; a non-text clipboard is never overwritten (text is typed instead) | not used |
+| Idle + unlocked-screen guard | ✓ | ✓ | refuses a secure-locked phone |
+| Rate limit (`send_interval_seconds`, `send_burst`) | ✓ | ✓ | ✓ |
+| Delivery confirmed | no (`delivery_verified: false`) | no | `appeared` read-back |
 
-December 2026, release build, visible-conversation reads and verified sends.
+## Where it works
+
+Plain status, not hopes. "Tested" means we ran the release build against a real KakaoTalk.
+
+| Setup | Status |
+|---|---|
+| macOS, Apple silicon (Mac mini M4) | Tested: read, send |
+| Windows 11 x64 laptop, KakaoTalk 26.10.0.5364 | Tested: read, send. Other KakaoTalk versions are **read-only** (no known send layout) |
+| Android tablet: Galaxy Tab S8 Ultra (portrait) | Tested: chats, read, send |
+| Android tablet: iPlay 60 (portrait) | Tested: chats. Other commands: no result recorded here |
+| Android foldable: Galaxy Z Fold4, KakaoTalk 26.10.2, kakaocli 0.1.1 | **Cover panel** (904x2316, closed): `setup --check`, `doctor`, `status`, `chats` (8 rooms), self-chat read, dry-run and one guarded self-chat send with read-back passed. **Main panel** (1812x2176): `setup --check`, `doctor`, `status`, `chats` (10 rooms) and an independent read-back of the same message passed; no send from the main panel. The main panel was tested with a temporary Android "opened" fold-state override because the hinge cannot be opened remotely; **physically unfolding the phone was not tested.** |
+| Android phones (other models), landscape, custom chat folders | Not tested |
+| macOS on Intel, Windows 10, Windows on ARM | Built or expected to work; **not tested** |
+| Linux | No desktop KakaoTalk driver; the Android path builds there but is not tested by us |
+| Open Chat tab scan on desktop | Not supported (Android `open-chats` lists joined rooms) |
+
+Measured on our own devices, December 2026, release build:
 
 | Host | Command | Time |
 |---|---|---|
 | Mac mini M4 | desktop read | 0.3–0.4 s |
 | Mac mini M4 | desktop send | ~2 s |
 | Windows 11 laptop | send | 1.2–1.9 s |
-| Galaxy Tab S8 Ultra | chats | ~4–5 s |
-| Galaxy Tab S8 Ultra | send | ~12 s |
+| Galaxy Tab S8 Ultra | chats / send | ~4–5 s / ~12 s |
 | iPlay 60 tablet | chats | ~9 s |
 
-Android times are dominated by the share-picker round trip; desktop reads are one capture
-plus OCR.
+Android times are dominated by the share-picker round trip; a desktop read is one capture plus OCR.
+
+## FAQ
+
+**Is this allowed?** It is unofficial and not affiliated with Kakao. It drives your own signed-in app, but automating an account may still break KakaoTalk's terms of service; that risk and the responsibility are yours.
+
+**Does it need my Kakao password?** No, except for the optional desktop `login` helper, which fills an ID and password you stored with `keys set kakao` into the app's own login window. Reading and sending never need it.
+
+**Why does it only see part of a long chat?** It reads what is on screen, like you do. There is no history access. `--watch` and `--since-last` build on the visible lines, and stop with an error (`anchor_found: false`) when the previous line has scrolled out of view, instead of guessing what is new.
+
+**What if it picks the wrong room?** It should refuse instead. A send into any room other than the verified one is a defect we treat as a security issue; report it privately ([SECURITY.md](SECURITY.md)).
+
+**Can it unlock my phone?** No. It wakes the screen and swipes away a plain (non-secure) lock screen; it stops with an error if a PIN, pattern or password lock is set.
+
+**Can two devices use it at once?** Yes, each with its own install, config, index and `send_enabled` switch; nothing syncs. Remember Kakao allows one desktop sign-in per account.
+
+**Why are some lines missing or wrong?** Small or low-contrast text, stickers and lettering inside images are not transcribed, and OCR can miss lines. Output marks what it could not determine instead of guessing.
+
+**Do I need Gemini or Jev?** No. Everything works without any key; they only help with hard frames and ambiguous room names.
 
 ## Optional providers
 
-Nothing here is required, and nothing assumes a specific host, file or account: every
-provider is off until you set its key, and the CLI works end to end without any of them.
+All off until you add a key; the CLI works end to end without any of them.
 
-| Provider | Setups | What it adds | Without it |
-|---|---|---|---|
-| Apple Vision (built into macOS) | B, D | Native offline OCR | — always present on macOS |
-| Windows.Media.Ocr (built into Windows) | C, D | Native offline OCR | install the Korean OCR capability |
-| RapidOCR ONNX (bundled DLLs on Windows; one ~23 MB model download, SHA-256-verified) | B, C, D | Local PP-OCR: first choice on Windows, backup on macOS | `--no-rapidocr` or `rapidocr_enabled = false` |
-| Gemini key (`GEMINI_API_KEY`) | all | Cloud transcription for hard frames; sends a cropped conversation image to Google. `GEMINI_OCR_MODEL` overrides the model; a key listed in `GEMINI_API_KEY_EXCLUDE` is never used | local OCR only; `--no-gemini` opts out per command |
-| Jev key (`TYPESAFE_API_KEY` / `JEV_API_KEY`) | all | Tie-breaks ambiguous room names and sender sides | the CLI asks for an exact name instead of guessing |
-| Gemini Decision (`GEMINI_DECISION_API_KEY`, falls back to the Gemini key) | all | Same tie-breaks when no Jev key is set | same |
+| Provider | What it adds | Without it |
+|---|---|---|
+| Apple Vision (built into macOS) | Offline OCR | always present on macOS |
+| Windows.Media.Ocr (built into Windows) | Offline OCR | install the Korean OCR capability |
+| RapidOCR ONNX (bundled DLLs on Windows; one ~23 MB model download, size- and SHA-256-verified) | Local PP-OCR: first choice on Windows, backup on macOS Apple silicon | `--no-rapidocr` or `rapidocr_enabled = false` |
+| Gemini (`GEMINI_API_KEY`) | Cloud transcription for hard frames; **sends a cropped conversation image to Google**. `GEMINI_OCR_MODEL` overrides the model; keys in `GEMINI_API_KEY_EXCLUDE` are never used | local OCR only; `--no-gemini` per command, `KAKAOCLI_GEMINI_OCR=off` globally |
+| Jev (`TYPESAFE_API_KEY` / `JEV_API_KEY`) | Tie-breaks ambiguous room names and sender sides | asks for an exact name |
+| Gemini Decision (`GEMINI_DECISION_API_KEY`, falls back to the Gemini key) | The same tie-breaks when no Jev key is set | same |
 
-Only anonymous match features or bubble geometry leave the device for a tie-break — never
-room names, message text or the index. `kakaocli keys set gemini|jev|kakao` prompts without
-echo and stores keys in the OS credential store (Keychain, Credential Manager, Secret
-Service), falling back to a private file next to the config (mode `0600`, owner-only ACL).
-Lookup order is environment → stored key → `key_files` in your own config. `keys list` and
-`doctor` report sources, never values.
+`kakaocli keys set gemini|jev|kakao` prompts without echo and stores the key in the OS credential store (Keychain, Credential Manager, Secret Service), falling back to a private file next to the config (mode `0600`, owner-only ACL). Lookup order: environment → stored key → `key_files` in your config.
 
 ## Reference
 
-Commands: `setup`, `doctor`, `status`, `login`, `index`, `chats`, `friends`,
-`open-chats`, `read`, `send`, `start`, `quit`, `keys`. Global flags: `--android`,
-`--serial`, `--config`, `--no-rapidocr`, `--no-gemini`, `--idle-seconds`,
-`--format text|json|jsonl` (`--json` is a shortcut).
+Global flags: `--android`, `--serial`, `--config`, `--no-rapidocr`, `--no-gemini`, `--idle-seconds`, `--format text|json|jsonl` (`--json` is a shortcut).
 
-`~/.config/kakaocli/config.toml` on macOS/Linux, `%LOCALAPPDATA%\kakaocli\config.toml` on
-Windows (`--config` overrides):
+Config: `~/.config/kakaocli/config.toml` on macOS/Linux, `%LOCALAPPDATA%\kakaocli\config.toml` on Windows (`--config` overrides). Unknown keys are rejected.
 
 ```toml
 send_enabled = false        # sends stay off until you opt in
@@ -295,38 +247,27 @@ send_burst = 3
 # rapidocr_model_dir = '/path/to/verified/model/cache'
 ```
 
-Environment: `KAKAOTALK_ID` / `KAKAOTALK_PASSWORD` (login), `GEMINI_API_KEY`,
-`GEMINI_API_KEY_EXCLUDE`, `GEMINI_OCR_MODEL`, `GEMINI_DECISION_API_KEY`,
-`GEMINI_DECISION_MODEL`, `TYPESAFE_API_KEY` / `JEV_API_KEY`, `KAKAOCLI_GEMINI_OCR=off`,
-`ANDROID_SERIAL`.
+Environment: `KAKAOTALK_ID` / `KAKAOTALK_PASSWORD` (login), `GEMINI_API_KEY`, `GEMINI_API_KEY_EXCLUDE`, `GEMINI_OCR_MODEL`, `GEMINI_DECISION_API_KEY`, `GEMINI_DECISION_MODEL`, `TYPESAFE_API_KEY` / `JEV_API_KEY`, `KAKAOCLI_GEMINI_OCR=off`, `ANDROID_SERIAL`.
 
 ## Limits
 
-- Reads return only the visible conversation. Times and senders can come back `null`;
-  repeated identical lines are not unique message IDs.
-- Windows layout is verified against KakaoTalk 26.10.0.5364; a version without a known
-  profile is read-only. macOS needs no per-version profile.
-- Small or low-contrast text, stickers and lettering inside images are not transcribed.
-- One desktop sign-in per account is Kakao's rule, not ours; `login --confirm-logout`
-  accepts a verified takeover prompt, nothing more.
-- Android: tested on two tablets in portrait; other phone models, landscape and custom
-  chat folders are untested. The CLI never unlocks the phone.
-- Linux has no desktop KakaoTalk driver; the binary there builds for the Android path.
+- Reads return only the visible conversation. Times and senders can be `null`; repeated identical lines are not unique message IDs.
+- Windows send layout is verified against KakaoTalk 26.10.0.5364 only; other versions are read-only. macOS needs no per-version profile.
+- Small or low-contrast text, stickers and text inside images are not transcribed.
+- One desktop sign-in per account is Kakao's rule, not ours.
+- A send is one line (4000 UTF-16 units at most). Desktop sends do not confirm delivery.
+- The macOS Intel build has no RapidOCR (Apple Vision still reads).
+- Android: tested only on the tablets above in portrait and on the Fold4 as described in its row. The CLI wakes the screen and may launch KakaoTalk; it does not defeat a secure lock.
+- Linux has no desktop driver.
 
 ## Privacy
 
-The CLI saves no message text and no screenshots. Incremental reads store a SHA-256 of the
-last recognized line per hashed chat key; the send rate file holds one timestamp. To run
-fully offline: cache the RapidOCR models once (or `--no-rapidocr`), set
-`KAKAOCLI_GEMINI_OCR=off`, and configure no cloud decision key.
+Message text and screenshots are not saved. Incremental reads store a SHA-256 of the last recognized line per hashed chat key; the send-rate file holds one timestamp; the room index stores room and friend names in your config directory. On a desktop, `status` also caches the signed-in account's name, email and phone (read from the app's window on macOS, from the app's small account list on Windows — not chat data) in `account.json` next to the config for up to seven days. To run fully offline: cache the RapidOCR models once (or `--no-rapidocr`), set `KAKAOCLI_GEMINI_OCR=off`, and configure no cloud decision key.
 
 ## Contributing
 
-Issues and PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Build and test with
-`cargo build --release --locked` and `cargo test`; say which platform you ran.
+Issues and PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Build and test with `cargo build --release --locked` and `cargo test --locked`; say which platform you ran.
 
 ## License
 
-[MIT](LICENSE). **Unofficial: not affiliated with, endorsed by, or sponsored by Kakao.**
-KakaoTalk is a trademark of Kakao Corp. Automating your own account may violate the app's
-terms of service; you are responsible for how you use this tool.
+[MIT](LICENSE). **Unofficial: not affiliated with, endorsed by, or sponsored by Kakao.** KakaoTalk is a trademark of Kakao Corp. Automating your own account may violate the app's terms of service; you are responsible for how you use this tool.

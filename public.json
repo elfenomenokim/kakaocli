@@ -52,6 +52,8 @@
     "docs/logo.svg",
     "docs/demo/demo-light.gif",
     "docs/demo/demo-dark.gif",
+    "docs/demo/demo-dark-ko.gif",
+    "docs/demo/demo-light-ko.gif",
     "docs/diagrams/command-flow.mmd",
     "docs/diagrams/command-flow.ko.mmd",
     "docs/diagrams/command-flow.light.svg",

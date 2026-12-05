@@ -58,8 +58,10 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-There are no unit tests yet; the build on all three desktop targets is the current
-suite. `release/build.sh` produces the distributable binaries (macOS universal, Windows
+`cargo test` runs the unit tests (room matching, config parsing, OCR line assembly,
+Android tab/chip detection from dumps); they do not drive a live KakaoTalk, so also
+build on all three desktop targets and run the changed path on a real device.
+`release/build.sh` produces the distributable binaries (macOS universal, Windows
 x64 with the pinned ONNX Runtime DLLs) and their SHA-256 manifests.
 
 ## Implementation rules
