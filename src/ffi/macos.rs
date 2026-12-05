@@ -1,3 +1,12 @@
+// Pixel and model geometry is bounded by the captured image (far below 2^31);
+// the integer pixel casts are intentional and clamped by the caller. Window
+// dimensions and timeout seconds stay far below f64's 2^52 exact range.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+
 use crate::{
     Profile, Window, exact_room,
     index::{Pane, Room},
@@ -16,7 +25,7 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFNumberType, CFRetained, CFString, CFType,
-    CGPoint, CGRect, CGSize,
+    CGPoint, CGRect, CGSize, Type,
 };
 use objc2_core_graphics::*;
 use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSError, NSIndexSet, NSString};
@@ -93,6 +102,9 @@ pub fn installed() -> bool {
     workspace()
         .URLForApplicationWithBundleIdentifier(&NSString::from_str(BUNDLE_ID))
         .is_some()
+}
+pub fn installed_version() -> Option<String> {
+    version()
 }
 pub fn version() -> Option<String> {
     let url = apps()
@@ -177,8 +189,8 @@ fn enumerate_windows(include_untitled: bool) -> Result<Vec<Window>> {
         }
         let front = front == Some(pid) && !result.iter().any(|w| w.front);
         result.push(Window {
-            id: id as usize,
-            pid: pid as u32,
+            id: usize::try_from(id).unwrap_or_default(),
+            pid: u32::try_from(pid).unwrap_or_default(),
             title,
             rect: [
                 rect.origin.x as i32,
@@ -331,11 +343,11 @@ fn capture_rgb(cg: &CGImage) -> Result<RgbImage> {
     );
     drop(ctx);
     let mut rgb = Vec::with_capacity(width * height * 3);
-    for p in rgba.chunks_exact(4) {
+    for p in rgba.as_chunks::<4>().0 {
         rgb.extend_from_slice(&p[..3]);
     }
     ensure!(
-        rgb.chunks_exact(3).any(|p| p != &rgb[..3]),
+        rgb.as_chunks::<3>().0.iter().any(|p| p != &rgb[..3]),
         "KakaoTalk window image is blank"
     );
     RgbImage::from_raw(width as u32, height as u32, rgb).context("invalid image buffer")
@@ -355,7 +367,7 @@ pub fn capture(w: &Window) -> Result<RgbImage> {
         "macOS 14 or later is required for window capture"
     );
     let (tx, rx) = std::sync::mpsc::channel();
-    let (wanted, pid, title) = (w.id as u32, w.pid as i32, w.title.clone());
+    let (wanted, pid, title) = (u32::try_from(w.id).unwrap_or(u32::MAX), i32::try_from(w.pid).unwrap_or_default(), w.title.clone());
     let completion = RcBlock::new(move |c: *mut SCShareableContent, _: *mut NSError| {
         autoreleasepool(|_| {
             let Some(content) = (unsafe { c.as_ref() }) else {
@@ -467,7 +479,7 @@ pub fn vision_worker_main() -> Result<i32> {
 fn ocr(frame: &RgbImage) -> Result<Vec<Line>> {
     // The capture is already sized for vision; run one request on the caller's crop.
     let mut rgba = Vec::with_capacity(frame.width() as usize * frame.height() as usize * 4);
-    for pixel in frame.as_raw().chunks_exact(3) {
+    for pixel in frame.as_raw().as_chunks::<3>().0 {
         rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
     }
     let bytes = CFData::from_bytes(&rgba);
@@ -557,6 +569,20 @@ pub fn korean_word_ok(word: &str) -> bool {
 fn ax_allowed() -> bool {
     (unsafe { AXIsProcessTrusted() }) && CGPreflightPostEventAccess()
 }
+fn ax_children(e: &CFType, key: &str) -> Vec<CFRetained<CFType>> {
+    let Some(array) = ax_get(e, key).and_then(|a| a.downcast::<CFArray>().ok()) else {
+        return Vec::new();
+    };
+    (0..array.count().min(1_000))
+        .filter_map(|i| unsafe {
+            array
+                .value_at_index(i)
+                .cast::<CFType>()
+                .as_ref()
+                .map(CFType::retain)
+        })
+        .collect()
+}
 fn ax_get(e: &CFType, key: &str) -> Option<CFRetained<CFType>> {
     let mut out = std::ptr::null_mut();
     let res = unsafe { AXUIElementCopyAttributeValue(e, &CFString::from_str(key), &mut out) };
@@ -580,7 +606,7 @@ fn focus_edit(app: &CFType, w: &Window) -> Result<CFRetained<CFType>> {
         is_unlocked() == Some(true)
             && workspace()
                 .frontmostApplication()
-                .is_some_and(|a| a.processIdentifier() == w.pid as i32),
+                .is_some_and(|a| a.processIdentifier() == i32::try_from(w.pid).unwrap_or_default()),
         "screen or app focus changed; stopped"
     );
     let win = ax_get(app, "AXFocusedWindow").context("cannot verify focused KakaoTalk window")?;
@@ -618,7 +644,7 @@ impl Drop for Foreground {
 pub fn send(w: &Window, text: &str, idle: u64) -> Result<()> {
     ensure!(ax_allowed(), "enable Accessibility for the terminal or CLI");
     guard(idle)?;
-    let pid = w.pid as i32;
+    let pid = i32::try_from(w.pid).unwrap_or_default();
     let _front = Foreground {
         previous: workspace().frontmostApplication(),
         pid,
@@ -633,12 +659,12 @@ pub fn send(w: &Window, text: &str, idle: u64) -> Result<()> {
                 .context("no KakaoTalk Accessibility object")?,
         )
     };
-    let focused = ax_get(&ax, "AXFocusedWindow")
-        .context("open and focus the exact KakaoTalk conversation before sending")?;
-    ensure!(
-        ax_string(&focused, "AXTitle").as_deref() == Some(w.title.as_str()),
-        "select the exact conversation in KakaoTalk first"
-    );
+    // Raise the exact room window instead of demanding it was already focused;
+    // another room can be frontmost after a read or a person's own use.
+    let exact = ax_children(&ax, "AXWindows")
+        .into_iter()
+        .find(|e| ax_string(e, "AXTitle").as_deref() == Some(w.title.as_str()))
+        .context("open the exact KakaoTalk conversation before sending")?;
     ensure!(
         app.activateWithOptions(NSApplicationActivationOptions::empty())
             || workspace()
@@ -647,13 +673,19 @@ pub fn send(w: &Window, text: &str, idle: u64) -> Result<()> {
         "could not activate KakaoTalk"
     );
     unsafe {
-        AXUIElementPerformAction(&*focused, &CFString::from_str("AXRaise"));
+        AXUIElementPerformAction(&*exact, &CFString::from_str("AXRaise"));
     }
-    std::thread::sleep(Duration::from_millis(70));
+    std::thread::sleep(Duration::from_millis(120));
+    let focused = ax_get(&ax, "AXFocusedWindow")
+        .context("the exact KakaoTalk conversation did not take focus")?;
+    ensure!(
+        ax_string(&focused, "AXTitle").as_deref() == Some(w.title.as_str()),
+        "could not focus the exact conversation in KakaoTalk"
+    );
     let target = windows()?
         .into_iter()
-        .find(|v| v.id == w.id && v.front && v.title == w.title)
-        .context("exact chat no longer frontmost")?;
+        .find(|v| v.id == w.id && v.title == w.title)
+        .context("the exact chat window disappeared")?;
     guard(idle)?;
     let point = composer_point(&target)
         .context("KakaoTalk message input was not found; open the exact chat and retry")?;

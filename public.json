@@ -39,15 +39,15 @@
     "src/index.rs",
     "src/keys.rs",
     "src/login.rs",
-    "src/macos.rs",
+    "src/ffi/macos.rs",
     "src/ocr.rs",
     "src/provider.rs",
     "src/rapidocr.rs",
     "src/setup.rs",
     "src/rapidocr_unavailable.rs",
-    "src/unsupported.rs",
-    "src/windows.rs",
-    "src/macos/room_list.rs",
+    "src/ffi/unsupported.rs",
+    "src/ffi/windows.rs",
+    "src/ffi/macos/room_list.rs",
     "src/rapidocr/db.rs",
     "docs/logo.svg",
     "docs/demo/demo-light.gif",
@@ -66,6 +66,8 @@
     "docs/demo/capture/3-chats.txt",
     "docs/demo/capture/4-read.txt",
     "docs/demo/capture/5-send.txt",
-    "docs/diagrams/render.sh"
+    "docs/diagrams/render.sh",
+    "src/android_fixtures/tablet_chats.xml",
+    "src/android_fixtures/tablet_friends.xml"
   ]
 }

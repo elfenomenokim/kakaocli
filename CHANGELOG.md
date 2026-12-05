@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 `MAJOR.MINOR.PATCH`.
 
+## [0.1.1] - 2026-12-05
+
+### Fixed
+
+- `status` reports the running app version beside `installed_version` and
+  `upgrade_pending` after an in-place upgrade; `start` restarts an older running
+  Windows build and launches the newest installed one. Locked desktops still
+  report running/version/account, while `send` stays blocked.
+- macOS sends raise the exact room window instead of requiring it to be focused
+  first; date dividers merged into a bubble are dropped; the idle guard measures
+  physical HID input, so an agent's own clicks do not block the next command.
+- Android tablets use the left rail's selected tab, normalize the Chats tab to
+  the `전체` chip by geometry, and send through the share picker's submit button.
+
+### Changed
+
+- All OS FFI lives in `src/ffi/macos.rs` and `src/ffi/windows.rs`; the crate denies
+  `unsafe_code` everywhere else. Clippy is warning-free and the pure logic has unit
+  tests, including OCR line assembly and Android tab/chip detection from dumps.
+- `feno-cowork kakao accounts` never contacts the Fold4 and reads `status` over
+  the recorded SSH route when a locked provider refuses `run_script`.
+
 ## [0.1.0] - 2026-12-05
 
 Initial public release, prepared from the tool as run on its author's machines.

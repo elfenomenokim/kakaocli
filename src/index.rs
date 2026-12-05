@@ -65,7 +65,7 @@ impl Index {
                 pane: Pane::Open,
             });
         }
-        let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        let time = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()).unwrap_or(u64::MAX);
         self.recent.insert(normal(name), time);
         if self.recent.len() > 500
             && let Some(oldest) = self
@@ -459,5 +459,48 @@ pub fn resolve(
             "open the exact room in KakaoTalk first: {}",
             crate::visible_text(&target.name)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Settings;
+
+    fn room(name: &str, pane: Pane) -> Room {
+        Room { name: name.into(), pane }
+    }
+
+    #[test]
+    fn rank_exact_prefix_contains_and_initials() {
+        assert_eq!(rank("Fenok", "Fenok"), 4);
+        assert_eq!(rank("Fenok", "fen"), 3);
+        assert_eq!(rank("My Fenok", "fen"), 2);
+        assert_eq!(rank("홍길동", "ㅎㄱㄷ"), 1);
+        assert_eq!(rank("홍길동", "zz"), 0);
+    }
+
+    #[test]
+    fn same_display_name_prefers_the_chat_pane() {
+        let index = Index {
+            rooms: vec![room("El Fenómeno", Pane::Friend), room("El Fenómeno", Pane::Chat)],
+            recent: BTreeMap::new(),
+            views: vec![],
+        };
+        let (found, source) = choose(&index, "El Fenómeno", &Settings::default())
+            .unwrap()
+            .expect("one deduplicated candidate");
+        assert_eq!(found.pane, Pane::Chat);
+        assert_eq!(source, "exact");
+    }
+
+    #[test]
+    fn an_unresolvable_tie_is_ambiguous() {
+        let index = Index {
+            rooms: vec![room("A 가방", Pane::Chat), room("B 가방", Pane::Chat)],
+            recent: BTreeMap::new(),
+            views: vec![],
+        };
+        assert!(choose(&index, "가방", &Settings::default()).is_err());
     }
 }

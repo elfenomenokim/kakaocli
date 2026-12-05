@@ -1,3 +1,7 @@
+// Pixel and model geometry is bounded by the captured image (far below 2^31);
+// the integer pixel casts are intentional and clamped by the caller.
+#![allow(clippy::cast_possible_truncation)]
+
 // RapidOCR DB postprocessing, ported from the reference implementation.
 use clipper2_rust::{EndType, JoinType, Point64, inflate_paths_64};
 use image::{GrayImage, Luma};
@@ -32,7 +36,7 @@ fn min_rect(points: Vec<Point<i32>>) -> Option<(Quad, f64, f64)> {
     let mut best = None;
     let mut area = f64::INFINITY;
     for (a, b) in hull.iter().zip(hull.iter().cycle().skip(1)) {
-        let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
+        let (dx, dy) = (f64::from(b.x - a.x), f64::from(b.y - a.y));
         let length = dx.hypot(dy);
         if length == 0.0 {
             continue;
@@ -45,7 +49,7 @@ fn min_rect(points: Vec<Point<i32>>) -> Option<(Quad, f64, f64)> {
             f64::NEG_INFINITY,
         );
         for p in &hull {
-            let (x, y) = (p.x as f64, p.y as f64);
+            let (x, y) = (f64::from(p.x), f64::from(p.y));
             let (u, v) = (x * c + y * s, y * c - x * s);
             l = l.min(u);
             t = t.min(v);
@@ -80,18 +84,18 @@ fn fast_score(q: Quad, data: &[f32], w: usize, h: usize) -> f64 {
     if x0 > x1 || y0 > y1 {
         return 0.0;
     }
-    let polygon = q.map(|(x, y)| Point::new((x - x0 as f64) as i32, (y - y0 as f64) as i32));
+    let polygon = q.map(|(x, y)| Point::new((x - f64::from(x0)) as i32, (y - f64::from(y0)) as i32));
     let mut mask = GrayImage::new((x1 - x0 + 1) as u32, (y1 - y0 + 1) as u32);
     draw_polygon_mut(&mut mask, &polygon, Luma([1]));
     let mut sum = 0.0;
     let mut count = 0;
     for (x, y, p) in mask.enumerate_pixels() {
         if p[0] != 0 {
-            sum += data[(y as usize + y0 as usize) * w + x as usize + x0 as usize] as f64;
+            sum += f64::from(data[(y as usize + y0 as usize) * w + x as usize + x0 as usize]);
             count += 1;
         }
     }
-    if count == 0 { 0.0 } else { sum / count as f64 }
+    if count == 0 { 0.0 } else { sum / f64::from(count) }
 }
 
 pub fn boxes(data: &[f32], w: usize, h: usize, img_w: u32, img_h: u32) -> Vec<Quad> {
@@ -136,14 +140,14 @@ pub fn boxes(data: &[f32], w: usize, h: usize, img_w: u32, img_h: u32) -> Vec<Qu
         }
         let q = clockwise(q.map(|(x, y)| {
             (
-                (x / w as f64 * img_w as f64).round_ties_even(),
-                (y / h as f64 * img_h as f64).round_ties_even(),
+                (x / w as f64 * f64::from(img_w)).round_ties_even(),
+                (y / h as f64 * f64::from(img_h)).round_ties_even(),
             )
         }))
         .map(|(x, y)| {
             (
-                x.clamp(0.0, (img_w - 1) as f64),
-                y.clamp(0.0, (img_h - 1) as f64),
+                x.clamp(0.0, f64::from(img_w - 1)),
+                y.clamp(0.0, f64::from(img_h - 1)),
             )
         });
         if distance(q[0], q[1]) as u32 > 3 && distance(q[0], q[3]) as u32 > 3 {

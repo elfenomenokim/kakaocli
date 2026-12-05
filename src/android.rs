@@ -119,67 +119,9 @@ impl Device {
     fn nodes(&self) -> Result<Vec<Node>> {
         self.parse_nodes(true)
     }
-    /// The system share sheet belongs to other packages; the picker does not.
-    fn all_nodes(&self) -> Result<Vec<Node>> {
-        self.parse_nodes(false)
-    }
     fn parse_nodes(&self, app_only: bool) -> Result<Vec<Node>> {
-        // Measured on an Android tablet: /proc/self/fd/1 streaming 3.6 s, dump-to-file plus cat
-        // 3.5 s, /dev/tty writes to the device's own terminal and returns no XML.
         let raw = self.exec(&["uiautomator", "dump", "/proc/self/fd/1"])?;
-        let start = raw
-            .find("<hierarchy")
-            .context("Android did not stream its UI; unlock it and open KakaoTalk")?;
-        let end = raw
-            .find("</hierarchy>")
-            .context("truncated Android UI hierarchy")?
-            + "</hierarchy>".len();
-        ensure!(end > start, "invalid Android UI hierarchy");
-        let mut reader = Reader::from_str(&raw[start..end]);
-        let mut out = Vec::new();
-        loop {
-            match reader
-                .read_event()
-                .map_err(|_| anyhow::anyhow!("invalid Android UI hierarchy"))?
-            {
-                Event::Empty(tag) | Event::Start(tag) if tag.name().as_ref() == b"node" => {
-                    let mut n = Node::default();
-                    let mut package = false;
-                    let mut desc = String::new();
-                    for attr in tag.attributes().flatten() {
-                        let val = attr
-                            .decode_and_unescape_value(reader.decoder())
-                            .map_err(|_| anyhow::anyhow!("invalid UI attribute"))?;
-                        match attr.key.as_ref() {
-                            b"package" => package = val == PACKAGE,
-                            b"text" => n.text = val.trim().into(),
-                            b"content-desc" => desc = val.trim().into(),
-                            b"bounds" => n.rect = bounds(&val).unwrap_or_default(),
-                            b"class" => n.edit = val.ends_with("EditText"),
-                            b"selected" => n.selected = val == "true",
-                            b"resource-id" => {
-                                n.id = val.rsplit('/').next().unwrap_or_default().into()
-                            }
-                            _ => (),
-                        }
-                    }
-                    if n.text.is_empty() {
-                        n.text = desc;
-                        n.desc_only = true;
-                    }
-                    if (package || !app_only) && n.rect[2] > n.rect[0] && n.rect[3] > n.rect[1] {
-                        out.push(n);
-                    }
-                }
-                Event::Eof => break,
-                _ => (),
-            }
-        }
-        ensure!(
-            !out.is_empty(),
-            "open KakaoTalk on an unlocked Android device"
-        );
-        Ok(out)
+        parse_xml(&raw, app_only)
     }
     pub fn chats(&self) -> Result<Vec<String>> {
         self.prepare()?;
@@ -355,6 +297,8 @@ impl Device {
                 .filter(|l| ocr::is_time(&l.text))
                 .filter(|l| pane_left.is_none() || (l.rect[0] + l.rect[2] / 2.0) >= 0.5)
                 .map(|l| {
+                    // Screen height is below 2^24 on every supported phone or tablet.
+                    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
                     let y = ((l.rect[1] + l.rect[3] / 2.0) * height as f32) as i32;
                     (y, l.text.clone())
                 })
@@ -375,16 +319,6 @@ impl Device {
     fn screen(&self) -> Result<Vec<ocr::Line>> {
         let png = adb_bytes(&["-s", self.serial(), "exec-out", "screencap", "-p"])?;
         ocr::png_lines(&png, 12_000)
-    }
-    fn tap_line(&self, lines: &[ocr::Line], want: impl Fn(&str) -> bool) -> Result<bool> {
-        let Some(line) = lines.iter().find(|l| want(&l.text)) else {
-            return Ok(false);
-        };
-        let (w, h) = self.size();
-        let x = ((line.rect[0] + line.rect[2] / 2.0) * w as f32) as i32;
-        let y = ((line.rect[1] + line.rect[3] / 2.0) * h as f32) as i32;
-        self.tap(x, y)?;
-        Ok(true)
     }
     /// Wake the phone and clear a non-secure keyguard; a secure one stops the caller.
     fn wake(&self) -> Result<()> {
@@ -416,15 +350,6 @@ impl Device {
             .unwrap_or_default()
     }
     /// Wait for the screen to settle instead of sleeping a fixed 2 s.
-    fn wait_for(&self, budget_ms: u64, ready: impl Fn(&str) -> bool) {
-        let start = Instant::now();
-        while start.elapsed().as_millis() < budget_ms as u128 {
-            if ready(&self.focus()) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(80));
-        }
-    }
     fn tap(&self, x: i32, y: i32) -> Result<()> {
         let xs = x.to_string();
         let ys = y.to_string();
@@ -722,34 +647,7 @@ impl Device {
     fn tab_nodes(&self, friends: bool) -> Result<Vec<Node>> {
         let mut nodes = self.nodes()?;
         let tab_label = if friends { "친구" } else { "채팅" };
-        let is_tab = |nodes: &[Node], friends: bool| -> bool {
-            // A tablet rail marks its selected tab directly.
-            let rail = if friends { "친구 탭" } else { "채팅 탭" };
-            if nodes.iter().any(|n| n.text.starts_with(rail) && n.selected) {
-                return true;
-            }
-            if friends {
-                let marker = ["추천친구", "채널", "친구추가순"];
-                return marker.iter().all(|m| nodes.iter().any(|n| n.text == *m));
-            }
-            let width = nodes.iter().map(|n| n.rect[2]).max().unwrap_or(1);
-            let height = nodes.iter().map(|n| n.rect[3]).max().unwrap_or(1);
-            let (left, top) = list_bounds(nodes, width, height);
-            let _ = left;
-            let chips: Vec<&Node> = nodes
-                .iter()
-                .filter(|n| matches!(n.text.as_str(), "전체" | "안읽음"))
-                .collect();
-            let all = chips.len() >= 2;
-            let same_row = chips.iter().any(|a| {
-                chips
-                    .iter()
-                    .any(|b| a.text != b.text && (a.rect[1] - b.rect[1]).abs() <= 8)
-            });
-            let top_ok = chips.iter().any(|n| n.rect[1] < height / 3 + top);
-            all && same_row && top_ok
-        };
-        if is_tab(&nodes, friends) {
+        if tab_selected(&nodes, friends) {
             if !friends {
                 nodes = self.select_all_chats(nodes)?;
             }
@@ -768,7 +666,7 @@ impl Device {
             std::thread::sleep(Duration::from_millis(700));
             nodes = self.nodes()?;
             ensure!(
-                is_tab(&nodes, friends),
+                tab_selected(&nodes, friends),
                 "could not open the {tab_label} tab on Android"
             );
             if !friends {
@@ -783,7 +681,7 @@ impl Device {
         } else {
             [(w * 375 / 10000, h * 458 / 1000), (w * 30 / 100, h - 130)]
         };
-        let mut on_tab = is_tab(&nodes, friends);
+        let mut on_tab = tab_selected(&nodes, friends);
         for (x, y) in spots {
             if on_tab {
                 break;
@@ -791,7 +689,7 @@ impl Device {
             self.tap(x, y)?;
             std::thread::sleep(Duration::from_millis(700));
             nodes = self.nodes()?;
-            on_tab = is_tab(&nodes, friends);
+            on_tab = tab_selected(&nodes, friends);
         }
         ensure!(
             on_tab,
@@ -808,19 +706,10 @@ impl Device {
     /// Folder names are user data, so the rule uses geometry and `selected`, not
     /// a literal name list.
     fn select_all_chats(&self, nodes: Vec<Node>) -> Result<Vec<Node>> {
-        let Some(all) = nodes.iter().find(|n| n.text == "전체" && !n.selected) else {
+        let Some(i) = chip_all_index(&nodes) else {
             return Ok(nodes);
         };
-        let band = all.rect[1];
-        let other_selected = nodes.iter().any(|n| {
-            n.selected
-                && n.text != "전체"
-                && (n.rect[1] - band).abs() <= 8
-                && n.rect[0] >= all.rect[0]
-        });
-        if !other_selected {
-            return Ok(nodes);
-        }
+        let all = &nodes[i];
         self.tap(mid_x(all), mid_y(all))?;
         std::thread::sleep(Duration::from_millis(700));
         self.nodes()
@@ -874,49 +763,28 @@ fn room_title_matches(title: &str, chat: &str) -> bool {
     }
 }
 
-/// The plain KakaoTalk app row's tap y, or None when only a room shortcut is listed.
-///
-/// The chooser's shortcut row repeats the app name as its title and names the room in a
-/// subtitle directly beneath, so the neighbouring node decides.
-fn plain_app_y(nodes: &[Node], screen_h: i32) -> Option<i32> {
-    let in_sheet = |n: &&Node| n.rect[1] > screen_h / 2;
-    for node in nodes.iter().filter(in_sheet) {
-        let text = normal(&node.text);
-        if text != "카카오톡" || node.text.contains('>') || node.text.contains("나에게") {
-            continue;
-        }
-        let shortcut = nodes.iter().filter(in_sheet).any(|sub| {
-            sub.rect[1] > node.rect[1]
-                && sub.rect[1] - node.rect[1] <= 45
-                && (sub.rect[0] - node.rect[0]).abs() <= 24
-                && (sub.text.contains("나에게") || sub.text.contains('>'))
-        });
-        if !shortcut {
-            return Some((node.rect[1] + node.rect[3]) / 2);
-        }
-    }
-    None
-}
 
-/// Find the target room in shared text lines: exact, then name plus a short badge.
-fn room_line<'a>(lines: &'a [ocr::Line], chat: &str) -> Option<&'a ocr::Line> {
-    if let Some(line) = lines.iter().find(|l| normal(&l.text) == chat) {
-        return Some(line);
-    }
-    lines.iter().find(|l| {
-        let text = normal(&l.text);
-        let Some(rest) = text.strip_prefix(chat) else {
-            return false;
-        };
-        !rest.is_empty()
-            && rest.chars().count() <= 8
-            && !rest.chars().any(|c| c.is_alphabetic() && !c.is_numeric())
-    })
-}
 
 /// Text rows in the left list column, one per row band, with their top y.
 /// The list column's left and top margins. A tablet's left rail is app chrome,
 /// so its rows start closer to the edge and at the very top.
+/// The 전체 chip to tap when another chip in its row is selected. Folder names
+/// are user data, so only the chip row geometry and `selected` decide.
+fn chip_all_index(nodes: &[Node]) -> Option<usize> {
+    let i = nodes.iter().position(|n| n.text == "전체" && !n.selected)?;
+    let all = &nodes[i];
+    nodes
+        .iter()
+        .enumerate()
+        .any(|(j, n)| {
+            j != i
+                && n.selected
+                && n.text != "전체"
+                && (n.rect[1] - all.rect[1]).abs() <= 8
+                && n.rect[0] >= all.rect[0]
+        })
+        .then_some(i)
+}
 fn list_bounds(nodes: &[Node], width: i32, height: i32) -> (i32, i32) {
     let rail = nodes
         .iter()
@@ -930,6 +798,91 @@ fn list_bounds(nodes: &[Node], width: i32, height: i32) -> (i32, i32) {
         (width / 8, height / 10)
     }
 }
+fn tab_selected(nodes: &[Node], friends: bool) -> bool {
+    // A tablet rail marks its selected tab directly.
+    let rail = if friends { "친구 탭" } else { "채팅 탭" };
+    if nodes.iter().any(|n| n.text.starts_with(rail) && n.selected) {
+        return true;
+    }
+    if friends {
+        let marker = ["추천친구", "채널", "친구추가순"];
+        return marker.iter().all(|m| nodes.iter().any(|n| n.text == *m));
+    }
+    let width = nodes.iter().map(|n| n.rect[2]).max().unwrap_or(1);
+    let height = nodes.iter().map(|n| n.rect[3]).max().unwrap_or(1);
+    let (left, top) = list_bounds(nodes, width, height);
+    let _ = left;
+    let chips: Vec<&Node> = nodes
+        .iter()
+        .filter(|n| matches!(n.text.as_str(), "전체" | "안읽음"))
+        .collect();
+    let all = chips.len() >= 2;
+    let same_row = chips.iter().any(|a| {
+        chips
+            .iter()
+            .any(|b| a.text != b.text && (a.rect[1] - b.rect[1]).abs() <= 8)
+    });
+    let top_ok = chips.iter().any(|n| n.rect[1] < height / 3 + top);
+    all && same_row && top_ok
+
+}
+
+fn parse_xml(raw: &str, app_only: bool) -> Result<Vec<Node>> {
+    let start = raw
+        .find("<hierarchy")
+        .context("Android did not stream its UI; unlock it and open KakaoTalk")?;
+    let end = raw
+        .find("</hierarchy>")
+        .context("truncated Android UI hierarchy")?
+        + "</hierarchy>".len();
+    ensure!(end > start, "invalid Android UI hierarchy");
+    let mut reader = Reader::from_str(&raw[start..end]);
+    let mut out = Vec::new();
+    loop {
+        match reader
+            .read_event()
+            .map_err(|_| anyhow::anyhow!("invalid Android UI hierarchy"))?
+        {
+            Event::Empty(tag) | Event::Start(tag) if tag.name().as_ref() == b"node" => {
+                let mut n = Node::default();
+                let mut package = false;
+                let mut desc = String::new();
+                for attr in tag.attributes().flatten() {
+                    let val = attr
+                        .decode_and_unescape_value(reader.decoder())
+                        .map_err(|_| anyhow::anyhow!("invalid UI attribute"))?;
+                    match attr.key.as_ref() {
+                        b"package" => package = val == PACKAGE,
+                        b"text" => n.text = val.trim().into(),
+                        b"content-desc" => desc = val.trim().into(),
+                        b"bounds" => n.rect = bounds(&val).unwrap_or_default(),
+                        b"class" => n.edit = val.ends_with("EditText"),
+                        b"selected" => n.selected = val == "true",
+                        b"resource-id" => {
+                            n.id = val.rsplit('/').next().unwrap_or_default().into()
+                        }
+                        _ => (),
+                    }
+                }
+                if n.text.is_empty() {
+                    n.text = desc;
+                    n.desc_only = true;
+                }
+                if (package || !app_only) && n.rect[2] > n.rect[0] && n.rect[3] > n.rect[1] {
+                    out.push(n);
+                }
+            }
+            Event::Eof => break,
+            _ => (),
+        }
+    }
+    ensure!(
+        !out.is_empty(),
+        "open KakaoTalk on an unlocked Android device"
+    );
+    Ok(out)
+}
+
 fn row_rows(nodes: &[Node], width: i32, height: i32, skip: &[&str], long_ok: bool) -> Vec<(i32, String)> {
     let (left, top) = list_bounds(nodes, width, height);
     let mut candidates: Vec<&Node> = nodes
@@ -991,4 +944,38 @@ fn bounds(s: &str) -> Option<[i32; 4]> {
         coords.next()?.ok()?,
         coords.next()?.ok()?,
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TABLET_CHATS: &str = include_str!("android_fixtures/tablet_chats.xml");
+    const TABLET_FRIENDS: &str = include_str!("android_fixtures/tablet_friends.xml");
+
+    #[test]
+    fn tablet_chat_tab_and_folder_chip_come_from_the_dump() {
+        let nodes = parse_xml(TABLET_CHATS, true).unwrap();
+        assert!(tab_selected(&nodes, false), "채팅 탭 rail is selected");
+        assert!(!tab_selected(&nodes, true));
+        let all = chip_all_index(&nodes).expect("안읽음 is selected, so 전체 needs a tap");
+        assert_eq!(nodes[all].text, "전체");
+    }
+
+    #[test]
+    fn tablet_friends_tab_is_selected_without_a_folder_tap() {
+        let nodes = parse_xml(TABLET_FRIENDS, true).unwrap();
+        assert!(tab_selected(&nodes, true), "친구 탭 rail is selected");
+        assert!(!tab_selected(&nodes, false));
+        assert!(chip_all_index(&nodes).is_none());
+    }
+
+    #[test]
+    fn one_chip_is_not_a_chats_tab() {
+        let xml = r#"<hierarchy>
+            <node package="com.kakao.talk" text="전체" bounds="[154,155][260,222]" selected="true" />
+        </hierarchy>"#;
+        let nodes = parse_xml(xml, true).unwrap();
+        assert!(!tab_selected(&nodes, false));
+    }
 }

@@ -288,9 +288,7 @@ pub fn run(
     }
     let mut android_serial = None;
     if use_android && !d.serials.is_empty() {
-        android_serial = if d.serials.len() == 1 {
-            Some(d.serials[0].clone())
-        } else if yes {
+        android_serial = if d.serials.len() == 1 || yes {
             Some(d.serials[0].clone())
         } else {
             let default = d.serials[0].clone();

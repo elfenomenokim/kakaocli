@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -14,14 +16,20 @@ mod android;
 mod index;
 mod keys;
 mod login;
+// SAFETY: the two OS modules are the only FFI boundary; each `unsafe` block is
+// justified at its call site. Everything outside them compiles with
+// `unsafe_code` denied.
 #[cfg(target_os = "macos")]
-#[path = "macos.rs"]
+#[allow(unsafe_code)]
+#[path = "ffi/macos.rs"]
 mod native;
 #[cfg(target_os = "windows")]
-#[path = "windows.rs"]
+#[allow(unsafe_code)]
+#[path = "ffi/windows.rs"]
 mod native;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-#[path = "unsupported.rs"]
+#[allow(unsafe_code)]
+#[path = "ffi/unsupported.rs"]
 mod native;
 mod ocr;
 mod provider;
@@ -137,6 +145,9 @@ enum Verb {
         /// Print the proposed text without touching KakaoTalk or the clipboard.
         #[arg(long)]
         dry_run: bool,
+        /// Internal wrapper: fail rather than re-open after its guarded wait.
+        #[arg(long, hide = true)]
+        require_open: bool,
     },
     Start,
     Quit,
@@ -271,11 +282,21 @@ fn is_room(p: &Profile, title: &str) -> bool {
 fn normal(s: &str) -> String {
     s.trim().nfc().collect()
 }
+/// Comparison form: case, accent and whitespace insensitive.
+pub(crate) fn fold(s: &str) -> String {
+    let lowered = normal(s).to_lowercase();
+    let plain: String = lowered
+        .nfd()
+        .filter(|c| !('\u{0300}'..='\u{036f}').contains(c))
+        .collect();
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 fn exact_room(p: &Profile, chat: &str, w: &Window, read_only: bool) -> bool {
     if !is_room(p, &w.title) {
         return false;
     }
-    let title = normal(&w.title);
+    let title = fold(&w.title);
+    let chat = fold(chat);
     if title == chat {
         return true;
     }
@@ -283,35 +304,26 @@ fn exact_room(p: &Profile, chat: &str, w: &Window, read_only: bool) -> bool {
         return false;
     }
     title
-        .strip_prefix(chat)
+        .strip_prefix(&chat)
         .and_then(|t| t.strip_prefix(" ("))
         .and_then(|t| t.strip_suffix(')'))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
 }
 fn read_target(
     p: &Profile,
-    settings: &Settings,
+    _settings: &Settings,
     chat: &str,
     windows: Vec<Window>,
 ) -> Result<Window> {
-    let mut matches: Vec<_> = windows
-        .iter()
-        .filter(|w| exact_room(p, chat, w, true))
-        .collect();
-    if matches.len() == 1 {
-        return Ok(matches.remove(0).clone());
-    }
-    if matches.len() > 1 {
-        let foreground: Vec<_> = matches.iter().filter(|w| w.front).collect();
-        if foreground.len() == 1 {
-            return Ok((**foreground[0]).clone());
-        }
-        if let Some(i) = provider::select_window(settings, &matches) {
-            return Ok(matches[i].clone());
-        }
-        bail!("multiple windows have that title; close duplicates or select one in KakaoTalk");
-    }
-    bail!("no open room has that exact title; open it in KakaoTalk (a separate window) and retry");
+    let mut matches = windows.into_iter().filter(|w| exact_room(p, chat, w, true));
+    let target = matches.next().context(
+        "no open room has that exact title; open it in KakaoTalk (a separate window) and retry",
+    )?;
+    ensure!(
+        matches.next().is_none(),
+        "multiple windows have that title; close duplicates"
+    );
+    Ok(target)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -531,6 +543,7 @@ fn run() -> Result<()> {
         text,
         dry_run: true,
         self_chat,
+        ..
     } = &cli.verb
     {
         ensure!(!self_chat || cli.android, "--self requires --android");
@@ -674,6 +687,11 @@ fn run() -> Result<()> {
             status["platform"] = json!(platform);
             status["version"] = json!(version);
             if adb.is_none() {
+                if let Some(installed) = native::installed_version() {
+                    let pending = version.as_deref() != Some(installed.as_str());
+                    status["installed_version"] = json!(installed);
+                    status["upgrade_pending"] = json!(pending);
+                }
                 let account = account::detect(index_dir, p.main, navigation_idle);
                 let login_sheet = status["login_window_detected"].as_bool() == Some(true);
                 let probe_signed = status["login_state"].as_str() == Some("signed_in");
@@ -685,11 +703,10 @@ fn run() -> Result<()> {
                 // form is signed in (Windows can be tray-only with no window).
                 status["signed_in"] = if login_sheet {
                     json!(false)
-                } else if probe_signed {
-                    json!(true)
-                } else if account["source"] == "more_pane" {
-                    json!(true)
-                } else if platform == "windows" && running && known {
+                } else if probe_signed
+                    || account["source"] == "more_pane"
+                    || (platform == "windows" && running && known)
+                {
                     json!(true)
                 } else {
                     Value::Null
@@ -887,6 +904,7 @@ fn run() -> Result<()> {
             chat,
             text,
             self_chat,
+            require_open,
             ..
         } => {
             let chat = normal(&chat);
@@ -906,11 +924,39 @@ fn run() -> Result<()> {
             let mut exact = native::windows()?
                 .into_iter()
                 .filter(|w| exact_room(p, &chat, w, false));
-            let w = exact.next().context("open the exact chat before sending")?;
-            ensure!(
-                exact.next().is_none(),
-                "multiple windows have that exact title; refusing to send"
-            );
+            let w = match exact.next() {
+                Some(w) => {
+                    ensure!(
+                        exact.next().is_none(),
+                        "multiple windows have that exact title; refusing to send"
+                    );
+                    w
+                }
+                None => {
+                    ensure!(!require_open, "the verified room is no longer open; nothing sent");
+                    // Send needs the room open, so open it the same way read does
+                    // (indexed row click) and keep the exact-title guard afterwards.
+                    let opened = index::resolve(p, &settings, &dir, &chat, idle)?.0;
+                    ensure!(
+                        exact_room(p, &chat, &opened, false),
+                        "KakaoTalk opened a different room; open the exact chat before sending"
+                    );
+                    // Windows navigation itself updates the system idle clock.
+                    // Wait for that input to age out, then re-check the guard and room.
+                    #[cfg(windows)]
+                    std::thread::sleep(Duration::from_secs(idle));
+                    let mut matches = native::windows()?
+                        .into_iter()
+                        .filter(|w| exact_room(p, &chat, w, false));
+                    let only = matches.next().context("opened room disappeared")?;
+                    ensure!(
+                        matches.next().is_none(),
+                        "multiple windows have that exact title; refusing to send"
+                    );
+                    ensure!(only.id == opened.id, "opened room changed; refusing to send");
+                    opened
+                }
+            };
             native::guard(idle)?;
             let _slot = use_send_slot(&dir, &settings)?;
             native::send(&w, &text, idle)?;
@@ -974,5 +1020,53 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("kakaocli: {}", visible_text(&format!("{e:#}")));
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fold_ignores_case_accents_and_spacing() {
+        assert_eq!(fold("El Fenómeno"), fold("el  fenomeno"));
+        assert_eq!(fold("홍길동"), fold(" 홍길동 "));
+        assert_ne!(fold("Fenomeno"), fold("Fenok"));
+    }
+
+    #[test]
+    fn folded_window_collision_is_refused_even_if_one_is_front() {
+        let window = |title: &str, front| Window {
+            id: 1,
+            pid: 1,
+            title: title.into(),
+            rect: [0, 0, 500, 500],
+            front,
+        };
+        let windows = vec![window("Café", true), window("Cafe", false)];
+        assert!(read_target(&PROFILES[0], &Settings::default(), "cafe", windows).is_err());
+    }
+
+    #[test]
+    fn config_parses_and_rejects_invalid_values() {
+        let dir = std::env::temp_dir().join(format!("kakaocli-config-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        std::fs::write(&path, "idle_seconds = 30\nsend_burst = 2\n").unwrap();
+        let parsed = Settings::load(&path, false).unwrap();
+        assert_eq!(parsed.idle_seconds, 30);
+        assert_eq!(parsed.send_burst, 2);
+
+        std::fs::write(&path, "send_burst = 0\n").unwrap();
+        assert!(Settings::load(&path, false).is_err());
+
+        std::fs::write(&path, "idle_seconds = 30\nnot_a_key = true\n").unwrap();
+        assert!(Settings::load(&path, false).is_err());
+
+        std::fs::write(&path, "not toml").unwrap();
+        assert!(Settings::load(&path, false).is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

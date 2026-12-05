@@ -1,3 +1,11 @@
+// Normalized boxes and pixel sizes are nonnegative and bounded by the captured
+// image (far below 2^31); the integer pixel casts are intentional.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+
 use crate::{Message, Profile, Settings, Window, keys, native, provider, rapidocr};
 use anyhow::{Context, Result, ensure};
 use image::{ImageFormat, ImageReader, RgbImage};
@@ -181,7 +189,7 @@ fn split_hangul_word(left: &str, right: &str) -> bool {
         return false;
     }
     let head = head.trim_end_matches(|c: char| c.is_ascii_punctuation());
-    if matches!(
+    let particle = matches!(
         head,
         "을" | "를"
             | "은"
@@ -196,11 +204,12 @@ fn split_hangul_word(left: &str, right: &str) -> bool {
             | "으로"
             | "와"
             | "과"
-    ) {
-        return true;
-    }
+    );
     #[cfg(target_os = "macos")]
     {
+        if particle {
+            return true;
+        }
         let standalone = matches!(
             tail,
             "이" | "그"
@@ -234,7 +243,7 @@ fn split_hangul_word(left: &str, right: &str) -> bool {
                 || !native::korean_word_ok(head))
     }
     #[cfg(not(target_os = "macos"))]
-    false
+    particle
 }
 
 fn windows_plain_theme(frame: &RgbImage) -> bool {
@@ -674,7 +683,7 @@ pub fn read(
     } else {
         (frame.height() as f32 * 0.065).round() as u32
     };
-    let bottom = (frame.height() as f64
+    let bottom = (f64::from(frame.height())
         * if mac {
             0.925
         } else if excel || windows_plain {
@@ -844,11 +853,88 @@ pub fn chat_rows(lines: &[Line]) -> Vec<&Line> {
                         && !l.text.trim().is_empty()
                         && !is_time(&l.text)
                 })
-                .min_by(|a, b| {
-                    (cy(a.rect) - cy(stamp.rect))
-                        .abs()
-                        .total_cmp(&(cy(b.rect) - cy(stamp.rect)).abs())
+                .max_by(|a, b| {
+                    a.text.chars().count().cmp(&b.text.chars().count()).then_with(|| {
+                        (cy(b.rect) - cy(stamp.rect))
+                            .abs()
+                            .total_cmp(&(cy(a.rect) - cy(stamp.rect)).abs())
+                    })
                 })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(text: &str, x: f32, y: f32, w: f32, h: f32) -> Line {
+        Line {
+            text: text.into(),
+            rect: [x, y, w, h],
+            score: None,
+        }
+    }
+
+    #[test]
+    fn chat_rows_prefer_name_over_self_badge_near_timestamp() {
+        let lines = vec![
+            line("0", 0.37, 0.433, 0.038, 0.016),
+            line("Fen6meno", 0.455, 0.436, 0.152, 0.010),
+            line("오후 3:03", 0.80, 0.435, 0.12, 0.012),
+        ];
+        let rows = chat_rows(&lines);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "Fen6meno");
+    }
+
+    #[test]
+    fn mac_splits_sender_label_from_bubble() {
+        let rows = mac_bodies(
+            vec![
+                line("Alice", 0.02, 0.200, 0.06, 0.010),
+                line("fresh C", 0.03, 0.213, 0.20, 0.014),
+            ],
+            1000,
+            1000,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name.as_deref(), Some("Alice"));
+        assert_eq!(rows[0].text, "fresh C");
+    }
+
+    #[test]
+    fn mac_splits_time_suffix() {
+        let rows = mac_bodies(vec![line("hello  오후 1:20", 0.30, 0.40, 0.20, 0.02)], 1000, 1000);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "hello");
+        assert_eq!(rows[0].time.as_deref(), Some("오후 1:20"));
+    }
+
+    #[test]
+    fn mac_drops_date_divider_and_stray_prefix() {
+        let rows = mac_bodies(
+            vec![line("습 2026년 12월 5일 토요일 안녕하세요", 0.10, 0.50, 0.40, 0.02)],
+            1000,
+            1000,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "안녕하세요");
+    }
+
+    #[test]
+    fn mac_drops_a_date_divider_row() {
+        let rows = mac_bodies(
+            vec![
+                line("첫 줄", 0.10, 0.30, 0.20, 0.02),
+                line("2026년 12월 5일 토요일", 0.30, 0.35, 0.20, 0.015),
+                line("둘째 줄", 0.10, 0.40, 0.20, 0.02),
+            ],
+            1000,
+            1000,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, "첫 줄");
+        assert_eq!(rows[1].text, "둘째 줄");
+    }
 }

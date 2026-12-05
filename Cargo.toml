@@ -1,12 +1,11 @@
 [package]
 name = "kakaocli"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 description = "Unofficial CLI that reads and sends KakaoTalk messages through the app on your own Mac, Windows PC or Android phone"
 repository = "https://github.com/elfenomenokim/kakaocli"
-homepage = "https://github.com/elfenomenokim/kakaocli"
 readme = "README.md"
 keywords = ["kakaotalk", "kakao", "cli", "automation", "ocr"]
 categories = ["command-line-utilities"]

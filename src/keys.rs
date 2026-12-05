@@ -167,38 +167,8 @@ fn private_get(path: &Path) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn make_private(path: &Path, _: &fs::File) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::{
-        Win32::{
-            Foundation::{HLOCAL, LocalFree},
-            Security::{
-                Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-                PSECURITY_DESCRIPTOR, SetFileSecurityW,
-            },
-        },
-        core::{PCWSTR, w},
-    };
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    // Protected DACL granting file access only to the object's owner.
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            w!("D:P(A;;FA;;;OW)"),
-            1,
-            &mut descriptor,
-            None,
-        )?;
-        let result = SetFileSecurityW(
-            PCWSTR(wide.as_ptr()),
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            descriptor,
-        )
-        .ok();
-        LocalFree(Some(HLOCAL(descriptor.0)));
-        result.context("cannot restrict fallback key file")
-    }
+fn make_private(path: &Path, file: &fs::File) -> Result<()> {
+    crate::native::make_private_key_file(path, file)
 }
 
 #[cfg(unix)]
@@ -216,6 +186,22 @@ fn erase(path: &Path) -> Result<bool> {
     }
 }
 
+/// Expand `~` against the given home and resolve relative paths against `dir`.
+fn resolve_files(files: &[PathBuf], dir: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    files
+        .iter()
+        .flat_map(|file| {
+            if let Ok(rest) = file.strip_prefix("~") {
+                home.map(|home| home.join(rest))
+            } else if file.is_absolute() {
+                Some(file.clone())
+            } else {
+                Some(dir.join(file))
+            }
+        })
+        .collect()
+}
+
 impl Store {
     pub fn new(config: &Path, files: &[PathBuf]) -> Self {
         let dir = config
@@ -226,19 +212,7 @@ impl Store {
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from);
-        let files = files
-            .iter()
-            .filter_map(|file| {
-                if let Ok(rest) = file.strip_prefix("~") {
-                    return Some(home.as_ref()?.join(rest));
-                }
-                Some(if file.is_absolute() {
-                    file.clone()
-                } else {
-                    dir.join(file)
-                })
-            })
-            .collect();
+        let files = resolve_files(files, &dir, home.as_deref());
         Self { dir, files }
     }
 
@@ -469,6 +443,40 @@ pub fn hint(kind: Kind, purpose: &str) {
             "kakaocli: a {} key can improve {purpose}; run kakaocli keys set {}",
             kind.name(),
             kind.name()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_files_resolve_relative_absolute_and_home() {
+        let dir = Path::new("/config");
+        let home = Path::new("/home/user");
+        let files = vec![
+            PathBuf::from("keys.env"),
+            PathBuf::from("/etc/keys.env"),
+            PathBuf::from("~/secrets/keys.env"),
+            PathBuf::from("~missing/keys.env"),
+        ];
+        assert_eq!(
+            resolve_files(&files, dir, Some(home)),
+            vec![
+                PathBuf::from("/config/keys.env"),
+                PathBuf::from("/etc/keys.env"),
+                PathBuf::from("/home/user/secrets/keys.env"),
+                PathBuf::from("/config/~missing/keys.env"),
+            ]
+        );
+        assert_eq!(
+            resolve_files(&files, dir, None),
+            vec![
+                PathBuf::from("/config/keys.env"),
+                PathBuf::from("/etc/keys.env"),
+                PathBuf::from("/config/~missing/keys.env"),
+            ]
         );
     }
 }

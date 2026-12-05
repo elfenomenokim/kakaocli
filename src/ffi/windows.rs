@@ -269,13 +269,24 @@ fn file_version(path: &Path) -> Option<String> {
 pub fn version() -> Option<String> {
     file_version(&executable()?)
 }
+/// The newest installed build, which differs from the running process until the
+/// old version is restarted after an in-place upgrade.
+pub fn installed_version() -> Option<String> {
+    file_version(&installed_executable()?)
+}
 pub fn start() -> Result<()> {
-    if !running() {
-        std::process::Command::new(
-            installed_executable().context("KakaoTalk executable not found; install KakaoTalk first")?,
-        )
-        .spawn()?;
+    let installed = installed_executable()
+        .context("KakaoTalk executable not found; install KakaoTalk first")?;
+    if running() {
+        // An in-place upgrade leaves the old build running until it is restarted.
+        if version() == file_version(&installed) {
+            return Ok(());
+        }
+        quit()?;
+        std::thread::sleep(Duration::from_millis(500));
+        ensure!(!running(), "close the old KakaoTalk from its tray Quit action");
     }
+    std::process::Command::new(installed).spawn()?;
     Ok(())
 }
 pub fn quit() -> Result<()> {
@@ -463,11 +474,11 @@ pub fn capture(w: &Window) -> Result<RgbImage> {
         std::slice::from_raw_parts(pixels.cast::<u8>(), width as usize * height as usize * 4)
     };
     let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
-    for bgra in data.chunks_exact(4) {
+    for bgra in data.as_chunks::<4>().0 {
         rgb.extend_from_slice(&[bgra[2], bgra[1], bgra[0]]);
     }
     ensure!(
-        rgb.chunks_exact(3).any(|p| p != &rgb[..3]),
+        rgb.as_chunks::<3>().0.iter().any(|p| p != &rgb[..3]),
         "window capture was blank; open or restore the chat window"
     );
     RgbImage::from_raw(width as u32, height as u32, rgb).context("invalid capture buffer")
@@ -519,7 +530,7 @@ pub fn ocr(frame: &RgbImage) -> Result<Vec<Line>> {
         frame
     };
     let mut bytes = Vec::with_capacity(src.as_raw().len() / 3 * 4);
-    for p in src.as_raw().chunks_exact(3) {
+    for p in src.as_raw().as_chunks::<3>().0 {
         bytes.extend_from_slice(&[p[2], p[1], p[0], 255]);
     }
     let writer = DataWriter::new()?;
@@ -1124,15 +1135,33 @@ fn focus_main(main: &Window, idle: u64) -> Result<Focus> {
 }
 fn switch_pane(main: &Window, from: Pane, to: Pane) -> Result<Vec<Line>> {
     if from != to {
-        let h = checked_window(main)?;
-        let monitor = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) };
-        let (mut dx, mut dy) = (0u32, 0u32);
-        unsafe {
-            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy)?;
+        // KakaoTalk may retain its prior monitor's UI scale after moving displays.
+        // Measure the visible list view in physical coordinates rather than assuming
+        // that its internal scale equals either the current monitor or system DPI.
+        unsafe extern "system" fn list_view(h: HWND, data: LPARAM) -> BOOL {
+            let name = window_title(h);
+            if (name.starts_with("ContactListView_") || name.starts_with("ChatRoomListView_"))
+                && unsafe { IsWindowVisible(h) }.as_bool()
+                && let Ok(bounds) = rect(h)
+                && bounds[2] > 0
+                && bounds[3] > 0
+            {
+                unsafe { &mut *(data.0 as *mut Vec<[i32; 4]>) }.push(bounds);
+            }
+            BOOL(1)
         }
-        let x = 32.0 * f64::from(dx) / 96.0 / f64::from(main.rect[2]);
-        let y = (if to == Pane::Friend { 57.0 } else { 118.0 }) * f64::from(dy)
-            / 96.0
+        let h = checked_window(main)?;
+        let mut views = Vec::<[i32; 4]>::new();
+        unsafe {
+            let _ = EnumChildWindows(Some(h), Some(list_view), LPARAM(&mut views as *mut _ as isize));
+        }
+        let [view] = views.as_slice() else {
+            bail!("cannot uniquely measure the KakaoTalk list layout");
+        };
+        let sidebar = f64::from(view[0] - main.rect[0]);
+        let x = sidebar / 2.0 / f64::from(main.rect[2]);
+        let y = sidebar * (if to == Pane::Friend { 57.0 } else { 118.0 })
+            / 64.0
             / f64::from(main.rect[3]);
         ensure!(
             (0.04..0.16).contains(&x) && (0.03..0.30).contains(&y),
@@ -1199,7 +1228,20 @@ pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Res
         switch_pane(main, current, pane)?
     };
     let rows = list_rows(lines, pane);
-    let mut matches = rows.iter().filter(|l| normal(&l.text) == target.name);
+    let wanted = crate::fold(&target.name);
+    let mut matches = rows.iter().filter(|l| {
+        // The native OCR sometimes reads an accented o as 6. Only use this
+        // for locating a unique row; the opened window still needs exact_room.
+        let seen = crate::fold(&l.text);
+        let candidate_matches = |candidate: &str| {
+            candidate == wanted
+                || (candidate.chars().count() >= 3
+                    && wanted
+                        .strip_suffix(candidate)
+                        .is_some_and(|prefix| prefix.ends_with(' ')))
+        };
+        candidate_matches(&seen) || candidate_matches(&seen.replace('6', "o"))
+    });
     let row = matches
         .next()
         .context("the exact room is not visible; open it in KakaoTalk first")?;
@@ -1216,14 +1258,24 @@ pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Res
         0,
         2,
     )?;
-    for _ in 0..10 {
-        if let Some(open) = windows()?
+    for _ in 0..20 {
+        let mut found: Vec<Window> = windows()?
             .into_iter()
-            .find(|w| w.front && exact_room(p, &target.name, w, true))
-        {
+            .filter(|w| exact_room(p, &target.name, w, true))
+            .collect();
+        ensure!(
+            found.len() <= 1,
+            "multiple windows have that exact title; refusing to choose"
+        );
+        if let Some(open) = found.pop() {
+            if let Ok(h) = checked_window(&open) {
+                unsafe {
+                    let _ = SetForegroundWindow(h);
+                }
+            }
             return Ok(open);
         }
-        std::thread::sleep(Duration::from_millis(70));
+        std::thread::sleep(Duration::from_millis(100));
     }
     bail!("KakaoTalk did not open the exact conversation window")
 }
@@ -1271,20 +1323,18 @@ fn composer_point(w: &Window, h: HWND) -> Result<POINT> {
     }
     // No exposed edit control: read the bottom band and use the lowest text line
     // (the cue or a draft). This still needs no version table.
-    if let Ok(frame) = capture(w) {
-        if let Ok(lines) = ocr(&frame) {
-            if let Some(line) = lines
-                .into_iter()
-                .filter(|l| l.rect[1] + l.rect[3] > 0.84 && l.rect[0] > 0.10)
-                .max_by(|a, b| (a.rect[1] + a.rect[3]).total_cmp(&(b.rect[1] + b.rect[3])))
-            {
-                let [wx, wy, ww, wh] = w.rect;
-                return Ok(POINT {
-                    x: wx + (f64::from(line.rect[0] + line.rect[2] / 2.0) * f64::from(ww)) as i32,
-                    y: wy + (f64::from(line.rect[1] + line.rect[3] / 2.0) * f64::from(wh)) as i32,
-                });
-            }
-        }
+    if let Ok(frame) = capture(w)
+        && let Ok(lines) = ocr(&frame)
+        && let Some(line) = lines
+            .into_iter()
+            .filter(|l| l.rect[1] + l.rect[3] > 0.84 && l.rect[0] > 0.10)
+            .max_by(|a, b| (a.rect[1] + a.rect[3]).total_cmp(&(b.rect[1] + b.rect[3])))
+    {
+        let [wx, wy, ww, wh] = w.rect;
+        return Ok(POINT {
+            x: wx + (f64::from(line.rect[0] + line.rect[2] / 2.0) * f64::from(ww)) as i32,
+            y: wy + (f64::from(line.rect[1] + line.rect[3] / 2.0) * f64::from(wh)) as i32,
+        });
     }
     bail!("KakaoTalk message input was not found; open the exact chat and unlock the PC")
 }
@@ -1376,10 +1426,8 @@ pub fn send(w: &Window, text: &str, min_idle: u64) -> Result<()> {
 /// `users\login_list.dat` maps a phone number to the account email and
 /// `users\last_pc_login.dat` starts with the account last signed in here. This
 /// is app account metadata, not chat history, and it needs no window or input.
-pub fn account(
-    _main_titles: &[&str],
-    _idle: u64,
-) -> Option<(Option<String>, Option<String>, Option<String>, &'static str)> {
+type AccountDetails = (Option<String>, Option<String>, Option<String>, &'static str);
+pub fn account(_main_titles: &[&str], _idle: u64) -> Option<AccountDetails> {
     let users = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
         .join("Kakao")
         .join("KakaoTalk")
@@ -1436,4 +1484,40 @@ pub fn login_required() -> bool {
         }
     }
     false
+}
+
+/// Restrict a fallback key file to its owner (Windows DACL).
+pub fn make_private_key_file(path: &Path, _: &std::fs::File) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::{
+            Foundation::{HLOCAL, LocalFree},
+            Security::{
+                Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+                PSECURITY_DESCRIPTOR, SetFileSecurityW,
+            },
+        },
+        core::{PCWSTR, w},
+    };
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: the descriptor is initialized by the call and freed below; the path
+    // is a NUL-terminated wide string that outlives both calls.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:P(A;;FA;;;OW)"),
+            1,
+            &mut descriptor,
+            None,
+        )?;
+        let result = SetFileSecurityW(
+            PCWSTR(wide.as_ptr()),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor,
+        )
+        .ok();
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        result.context("cannot restrict fallback key file")
+    }
 }

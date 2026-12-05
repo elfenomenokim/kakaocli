@@ -1,0 +1,11 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="1">
+  <node index="0" text="" resource-id="" class="android.view.View" package="com.kakao.talk" content-desc="친구 탭" selected="false" bounds="[0,664][112,748]" />
+  <node index="1" text="" resource-id="" class="android.view.View" package="com.kakao.talk" content-desc="채팅 탭" selected="true" bounds="[0,780][112,864]" />
+  <node index="2" text="" resource-id="" class="android.view.View" package="com.kakao.talk" content-desc="지금 탭, 숏폼과 오픈채팅을 포함합니다." selected="false" bounds="[0,896][112,980]" />
+  <node index="3" text="채팅" resource-id="com.kakao.talk:id/toolbar_main_title_text" class="android.widget.TextView" package="com.kakao.talk" content-desc="" selected="false" bounds="[154,77][226,126]" />
+  <node index="4" text="전체" resource-id="com.kakao.talk:id/tab_chip" class="android.widget.TextView" package="com.kakao.talk" content-desc="" selected="false" bounds="[154,155][260,222]" />
+  <node index="5" text="안읽음" resource-id="com.kakao.talk:id/tab_chip" class="android.widget.TextView" package="com.kakao.talk" content-desc="" selected="true" bounds="[271,155][402,222]" />
+  <node index="6" text="El Fenómeno" resource-id="com.kakao.talk:id/name" class="android.widget.TextView" package="com.kakao.talk" content-desc="" selected="false" bounds="[259,575][467,610]" />
+  <node index="7" text="리드 확인 맥 보내기 0328" resource-id="com.kakao.talk:id/message" class="android.widget.TextView" package="com.kakao.talk" content-desc="" selected="false" bounds="[259,617][652,649]" />
+</hierarchy>

@@ -10,6 +10,9 @@ fn unavailable<T>() -> Result<T> {
 pub fn installed() -> bool {
     false
 }
+pub fn installed_version() -> Option<String> {
+    None
+}
 pub fn running() -> bool {
     false
 }

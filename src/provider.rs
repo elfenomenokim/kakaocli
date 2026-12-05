@@ -1,4 +1,4 @@
-use crate::{Message, Settings, Window, android, keys};
+use crate::{Message, Settings, android, keys};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -13,6 +13,8 @@ fn agent() -> ureq::Agent {
         .build()
         .into()
 }
+// The provider accepts an image no larger than a few thousand pixels per side.
+#[allow(clippy::cast_possible_truncation)]
 fn google_text(key: &str, decision: bool, parts: Value, mime: &str) -> Option<String> {
     let var = if decision {
         "GEMINI_DECISION_MODEL"
@@ -65,6 +67,8 @@ pub fn gemini_ocr_available(settings: &Settings) -> bool {
     !gemini_ocr_off(settings) && settings.keys.gemini.is_some()
 }
 
+// The provider image is capped at 1600 px per side, so the resize dims fit u32.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn gemini_ocr(frame: &image::RgbImage, settings: &Settings) -> Option<Vec<Message>> {
     if gemini_ocr_off(settings) {
         return None;
@@ -187,17 +191,6 @@ pub fn decision(
     } else {
         None
     }
-}
-pub fn select_window(settings: &Settings, windows: &[&Window]) -> Option<usize> {
-    // Use just geometry. All candidates already have the exact requested title.
-    if windows.len() > 4 {
-        return None;
-    }
-    let candidates: Vec<_> = windows.iter().enumerate().map(|(i,w)| json!({"choice":i.to_string(),"width":w.rect[2],"height":w.rect[3],"front":w.front})).collect();
-    let mut choices = vec!["0", "1", "2", "3"];
-    choices.truncate(windows.len());
-    choices.push("unknown");
-    decision(settings, json!(candidates), "Select a normal-sized conversation window over a tiny preview. If dimensions do not distinguish them, choose unknown. Never guess.", &choices)?.0.parse().ok()
 }
 pub fn resolve_side(settings: &Settings, bubbles: &[Value]) -> Option<String> {
     decision(settings, json!(bubbles), "Classify the target bubble by alignment only. Outgoing bubbles align to the right; incoming bubbles align to the left. Identify the target relative to its neighbors. If not clear choose unknown.", &["me", "other", "unknown"]).map(|(s, _)| s).filter(|s| s != "unknown")

@@ -1,3 +1,12 @@
+// Model dimensions and resized image sides come from the ONNX session and are
+// bounded by the input image; the integer casts are intentional.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+
 //! Local PP-OCR through statically linked ONNX Runtime. Detection and CTC decoding
 //! follow the public RapidOCR reference postprocessing.
 
@@ -307,6 +316,8 @@ impl Engine {
     }
 }
 
+// ort's error type is fixed by the dependency and larger than clippy's threshold.
+#[allow(clippy::result_large_err)]
 fn session(bytes: &[u8]) -> Result<Session> {
     Session::builder()?
         .with_optimization_level(GraphOptimizationLevel::All)
@@ -321,7 +332,7 @@ fn session(bytes: &[u8]) -> Result<Session> {
 }
 
 fn multiple_of_32(size: u32, ratio: f64) -> u32 {
-    ((((size as f64 * ratio).trunc() / 32.0).round_ties_even() as u32) * 32).max(32)
+    ((((f64::from(size) * ratio).trunc() / 32.0).round_ties_even() as u32) * 32).max(32)
 }
 
 // Half-pixel bilinear resize, without an antialiasing filter on downscales,
@@ -331,9 +342,9 @@ fn resize(img: &RgbImage, width: u32, height: u32) -> RgbImage {
         return img.clone();
     }
     let axis = |at: u32, from: u32, to: u32| {
-        let p = (((at as f64 + 0.5) * from as f64 / to as f64) - 0.5).clamp(0.0, (from - 1) as f64);
+        let p = (((f64::from(at) + 0.5) * f64::from(from) / f64::from(to)) - 0.5).clamp(0.0, f64::from(from - 1));
         let lo = p as u32;
-        (lo, (lo + 1).min(from - 1), (p - lo as f64) as f32)
+        (lo, (lo + 1).min(from - 1), (p - f64::from(lo)) as f32)
     };
     let cols: Vec<_> = (0..width).map(|x| axis(x, img.width(), width)).collect();
     RgbImage::from_fn(width, height, |x, y| {
@@ -346,8 +357,8 @@ fn resize(img: &RgbImage, width: u32, height: u32) -> RgbImage {
             img.get_pixel(x1, y1),
         );
         Rgb(std::array::from_fn(|k| {
-            let top = a[k] as f32 * (1.0 - fx) + b[k] as f32 * fx;
-            let bot = c[k] as f32 * (1.0 - fx) + d[k] as f32 * fx;
+            let top = f32::from(a[k]) * (1.0 - fx) + f32::from(b[k]) * fx;
+            let bot = f32::from(c[k]) * (1.0 - fx) + f32::from(d[k]) * fx;
             (top * (1.0 - fy) + bot * fy).round() as u8
         }))
     })
@@ -359,7 +370,7 @@ fn normalize(img: &RgbImage, stride: u32, output: &mut [f32]) {
     for (x, y, rgb) in img.enumerate_pixels() {
         let i = (y * stride + x) as usize;
         for c in 0..3 {
-            output[c * plane + i] = (rgb[2 - c] as f32 / 255.0 - 0.5) / 0.5;
+            output[c * plane + i] = (f32::from(rgb[2 - c]) / 255.0 - 0.5) / 0.5;
         }
     }
 }
@@ -402,13 +413,13 @@ fn crop(img: &RgbImage, q: Quad) -> Option<RgbImage> {
                 let x = (ix + dx).clamp(0, img.width() as i32 - 1) as u32;
                 let p = img.get_pixel(x, y);
                 for c in 0..3 {
-                    value[c] += p[c] as f32 * wx * wy;
+                    value[c] += f32::from(p[c]) * wx * wy;
                 }
             }
         }
         Rgb(value.map(|v| v.round() as u8))
     });
-    Some(if h as f64 / w as f64 >= 1.5 {
+    Some(if f64::from(h) / f64::from(w) >= 1.5 {
         imageops::rotate270(&cropped)
     } else {
         cropped
@@ -432,10 +443,10 @@ fn decode(values: &[f32], alphabet: &[String]) -> (String, f64) {
         }
         if id != 0 && id != previous {
             text.push_str(&alphabet[id]);
-            sum += round5(best as f64);
+            sum += round5(f64::from(best));
             n += 1;
         }
         previous = id;
     }
-    (text, if n == 0 { 0.0 } else { round5(sum / n as f64) })
+    (text, if n == 0 { 0.0 } else { round5(sum / f64::from(n)) })
 }

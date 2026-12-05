@@ -1,3 +1,11 @@
+// Pixel geometry is bounded by the window size and process ids fit i32; the
+// integer casts are intentional and the coordinates come from AX rectangles.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
+
 use super::*;
 use objc2_core_foundation::{CFGetTypeID, Type};
 use std::thread::sleep;
@@ -766,10 +774,9 @@ pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Res
                     if let Some(room) = windows()?
                         .into_iter()
                         .find(|w| w.front && exact_room(p, &target.name, w, true))
+                        && (conversation_bounds(&room).is_some() || attempt == 9)
                     {
-                        if conversation_bounds(&room).is_some() || attempt == 9 {
-                            return Ok(room);
-                        }
+                        return Ok(room);
                     }
                     sleep(Duration::from_millis(55));
                 }
@@ -826,10 +833,8 @@ pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Res
 ///
 /// The pane is opened over Accessibility only on an idle, frontmost-able
 /// desktop, read, and closed again. Nothing is typed, sent or scrolled.
-pub fn account(
-    main_titles: &[&str],
-    idle: u64,
-) -> Option<(Option<String>, Option<String>, Option<String>, &'static str)> {
+pub type AccountInfo = (Option<String>, Option<String>, Option<String>, &'static str);
+pub fn account(main_titles: &[&str], idle: u64) -> Option<AccountInfo> {
     fn collect(e: &CFType, depth: u8, out: &mut Vec<String>) {
         if depth > 14 || out.len() >= 80 {
             return;
