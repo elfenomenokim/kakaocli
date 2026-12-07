@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 `MAJOR.MINOR.PATCH`.
 
+## [Unreleased]
+
+### Added
+
+- A desktop send reads the room back after Return with local OCR and reports
+  `delivery_verified: true` only when a frame that differs from the pre-send
+  capture shows the exact sent text as the newest own bubble (whitespace the
+  OCR wraps is ignored, 2.5 s bound). Every other outcome stays `false` with the
+  reason in `delivery_note`.
+- `status --android` fills `signed_in` and `account` from KakaoTalk's own
+  Settings profile block (display name, phone or email, and the registered
+  email), then restores the tab it opened. Nothing is typed. Each successful
+  read is cached per device serial for seven days, so a secure-locked phone or a
+  closed app answers from that cache with `cached: true`; the first read still
+  needs the phone awake and unlocked.
+
 ## [0.1.2] - 2026-12-05
 
 ### Changed

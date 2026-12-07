@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::{Message, Settings, android, keys};
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -126,71 +128,129 @@ pub fn gemini_ocr(frame: &image::RgbImage, settings: &Settings) -> Option<Vec<Me
     }
     Some(result)
 }
+fn read_decision(mut response: ureq::http::Response<ureq::Body>) -> Option<Value> {
+    response
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_json()
+        .ok()
+}
+
+fn valid_choice(answer: &Value, options: &[&str]) -> Option<String> {
+    let choice = answer["choice"].as_str()?;
+    (choice != "unknown"
+        && options.contains(&choice)
+        && answer["confidence"]
+            .as_f64()
+            .is_some_and(|p| (0.85..=1.0).contains(&p)))
+    .then(|| choice.to_owned())
+}
+
+fn luna_decision(
+    state: &Value,
+    question: &str,
+    criteria: &serde_json::Map<String, Value>,
+) -> Option<Value> {
+    let key = std::env::var("OPENAI_CREDIT_API_KEY_1").ok()?;
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let choices: Vec<_> = criteria
+        .iter()
+        .map(|(value, description)| json!({"value":value,"description":description}))
+        .collect();
+    let response = agent()
+        .post("https://api.openai.com/v1/decisions")
+        .header("Authorization", &format!("Bearer {key}"))
+        .send_json(json!({"model":"gpt-6-luna","input":[{"role":"user","content":[{"type":"input_json","data":{"state":state}}]}],
+            "questions":[{"name":"pick","type":"choice","instructions":question,"choices":choices}]}))
+        .ok()?;
+    let raw = read_decision(response)?;
+    let [answer] = raw["answers"].as_array()?.as_slice() else {
+        return None;
+    };
+    (answer["name"] == "pick" && answer["type"] == "choice").then(|| answer.clone())
+}
+
 pub fn decision(
     settings: &Settings,
     state: Value,
     question: &str,
     options: &[&str],
 ) -> Option<(String, &'static str)> {
-    if settings.keys.jev.is_none() && settings.keys.decision.is_none() {
-        keys::hint(keys::Kind::Jev, "ambiguous room or sender selection");
-        return None;
+    let criteria: serde_json::Map<String, Value> = options
+        .iter()
+        .map(|choice| {
+            let description = match *choice {
+                "me" => {
+                    "the target bubble is right-aligned, indicating an outgoing message".to_owned()
+                }
+                "other" => {
+                    "the target bubble is left-aligned, indicating an incoming message".to_owned()
+                }
+                "unknown" => "the supplied evidence does not distinguish the options".to_owned(),
+                id => format!(
+                    "candidate {id} best satisfies the question using the supplied evidence"
+                ),
+            };
+            (choice.to_string(), json!(description))
+        })
+        .collect();
+    // No explicit model: a pinned TypeSafe wire model disables the service's fallback.
+    let mut request = json!({"state":state,"questions":{"pick":{"type":"choice","instructions":question,"criteria":criteria}}});
+    let loopback: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into();
+    match loopback
+        .post("http://127.0.0.1:58985/tool/kakao-cli/systemone")
+        .header("X-Feno-Decision-Timeout-Ms", "19000")
+        .send_json(&request)
+    {
+        Ok(response) => {
+            let raw = read_decision(response)?;
+            let source = match raw["model"].as_str() {
+                Some("luna-decision-1") => "luna_decision",
+                Some("gemini-decision-1") => "gemini_decision",
+                _ => "jev",
+            };
+            return Some((valid_choice(&raw["answers"]["pick"], options)?, source));
+        }
+        // Do not resend once a local service may have accepted the request.
+        Err(ureq::Error::Io(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
+        Err(_) => return None,
     }
     if let Some(key) = &settings.keys.jev {
-        let options_map: serde_json::Map<String, Value> = options
-            .iter()
-            .map(|v| {
-                let description = match *v {
-                    "me" => "the target bubble is right-aligned, indicating an outgoing message"
-                        .to_string(),
-                    "other" => "the target bubble is left-aligned, indicating an incoming message"
-                        .to_string(),
-                    "unknown" => {
-                        "the supplied evidence does not distinguish the options".to_string()
-                    }
-                    id => format!(
-                        "candidate {id} best satisfies the question using the supplied evidence"
-                    ),
-                };
-                (v.to_string(), json!(description))
-            })
-            .collect();
-        let req = json!({"model":"jev-latest","state":state,"questions":{"pick":{"type":"choice","instructions":question,"criteria":options_map}}});
-        if let Ok(mut res) = agent()
+        request["model"] = json!("jev-latest");
+        match agent()
             .post("https://api.typesafe.ai/v1/systemone")
             .header("Authorization", &format!("Bearer {}", key.value))
-            .send_json(req)
+            .send_json(&request)
         {
-            let raw: std::result::Result<Value, _> =
-                res.body_mut().with_config().limit(64 * 1024).read_json();
-            if let Ok(raw) = raw {
-                let a = &raw["answers"]["pick"];
-                if a["confidence"]
-                    .as_f64()
-                    .is_some_and(|p| (0.85..=1.0).contains(&p))
-                    && let Some(s) = a["choice"]
-                        .as_str()
-                        .filter(|s| *s != "unknown" && options.contains(s))
-                {
-                    return Some((s.into(), "jev"));
+            Ok(response) => {
+                let raw = read_decision(response)?;
+                return Some((valid_choice(&raw["answers"]["pick"], options)?, "jev"));
+            }
+            Err(ureq::Error::StatusCode(402)) => {
+                if let Some(answer) = luna_decision(&state, question, &criteria) {
+                    return Some((valid_choice(&answer, options)?, "luna_decision"));
                 }
             }
+            Err(_) => return None,
         }
+    } else if settings.keys.decision.is_none() {
+        keys::hint(keys::Kind::Jev, "ambiguous room or sender selection");
+        return None;
     }
     let raw = google_decision(
         settings,
         json!([{"text":json!({"instruction":question,"state":state,"allowed_choices":options,"response":"JSON only: {\"choice\":\"allowed choice\",\"confidence\":0.0}"}).to_string()}]),
     )?;
-    let s = raw["choice"].as_str()?;
-    if options.contains(&s)
-        && raw["confidence"]
-            .as_f64()
-            .is_some_and(|p| (0.85..=1.0).contains(&p))
-    {
-        Some((s.into(), "gemini_decision"))
-    } else {
-        None
-    }
+    Some((valid_choice(&raw, options)?, "gemini_decision"))
 }
 pub fn resolve_side(settings: &Settings, bubbles: &[Value]) -> Option<String> {
     decision(settings, json!(bubbles), "Classify the target bubble by alignment only. Outgoing bubbles align to the right; incoming bubbles align to the left. Identify the target relative to its neighbors. If not clear choose unknown.", &["me", "other", "unknown"]).map(|(s, _)| s).filter(|s| s != "unknown")

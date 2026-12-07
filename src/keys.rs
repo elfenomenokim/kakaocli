@@ -41,12 +41,13 @@ pub enum Action {
     },
 }
 
+#[derive(Clone)]
 pub struct Credential {
     pub value: String,
     pub source: &'static str,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Keys {
     pub gemini: Option<Credential>,
     pub decision: Option<Credential>,

@@ -16,6 +16,8 @@ mod android;
 mod index;
 mod keys;
 mod login;
+#[cfg(test)]
+mod readback_fixtures;
 // SAFETY: the two OS modules are the only FFI boundary; each `unsafe` block is
 // justified at its call site. Everything outside them compiles with
 // `unsafe_code` denied.
@@ -154,7 +156,7 @@ enum Verb {
     Doctor,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
     key_files: Vec<PathBuf>,
@@ -485,6 +487,82 @@ fn snapshot_new(
         anchor_found,
     ))
 }
+/// How long a desktop send waits for the room to show the new bubble.
+const DELIVERY_TIMEOUT: Duration = Duration::from_millis(2500);
+
+struct Delivery {
+    verified: bool,
+    note: &'static str,
+    waited_ms: u128,
+}
+
+/// True when the newest bubble on our side of the room is the exact sent text.
+/// Whitespace is ignored because OCR assembles a wrapped line with a space or,
+/// for a word split at the boundary, none; the characters must otherwise match.
+fn newest_own_line_is(rows: &[Message], sent: &str) -> bool {
+    let canon = |s: &str| -> String {
+        normal(s)
+            .chars()
+            .filter(|c| !c.is_whitespace() && !c.is_control())
+            .collect()
+    };
+    let sent = canon(sent);
+    !sent.is_empty()
+        && rows
+            .iter()
+            .rev()
+            .find(|r| r.sender.as_deref() == Some("me"))
+            .is_some_and(|r| canon(&r.text) == sent)
+}
+
+/// Read the visible room back after Return and report delivery only when a
+/// frame that differs from the pre-send capture shows the sent text as the
+/// newest own line. Local OCR only, and bounded by `DELIVERY_TIMEOUT`; any
+/// other outcome stays unverified with the reason in `note`.
+fn verify_delivery(
+    settings: &Settings,
+    p: &Profile,
+    w: &Window,
+    text: &str,
+    baseline: Option<&str>,
+) -> Delivery {
+    let started = Instant::now();
+    let unverified = |note| Delivery {
+        verified: false,
+        note,
+        waited_ms: started.elapsed().as_millis(),
+    };
+    let Some(baseline) = baseline else {
+        return unverified("read_back_unavailable");
+    };
+    let mut local = settings.clone();
+    local.no_gemini = true;
+    local.rapidocr_enabled = false;
+    let mut last = "no_new_message_seen";
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let Ok(frame) = native::capture(w) else {
+            return unverified("read_back_unavailable");
+        };
+        if digest(frame.as_raw()) != baseline {
+            match ocr::read(frame, w, &local, p, &mut BTreeMap::new()) {
+                Ok((rows, _, _)) if newest_own_line_is(&rows, text) => {
+                    return Delivery {
+                        verified: true,
+                        note: "newest_own_line",
+                        waited_ms: started.elapsed().as_millis(),
+                    };
+                }
+                Ok(_) => last = "newest_own_line_differs",
+                Err(_) => last = "read_back_ocr_failed",
+            }
+        }
+        if started.elapsed() >= DELIVERY_TIMEOUT {
+            return unverified(last);
+        }
+    }
+}
+
 fn use_send_slot(dir: &Path, s: &Settings) -> Result<std::fs::File> {
     use std::io::Read;
     let mut f = state_file(dir, "send-rate")?;
@@ -583,7 +661,7 @@ fn run() -> Result<()> {
         );
         let desktop_login = login::status(profile(native::version().as_deref()));
         let android_login =
-            match android::Device::open(cli.serial.as_deref()).and_then(|device| device.status()) {
+            match android::Device::open(cli.serial.as_deref()).and_then(|device| device.status(&dir)) {
                 Ok(status) if status["running"] == true => "unconfirmed",
                 Ok(_) => "not_running",
                 Err(_) => "unavailable",
@@ -655,7 +733,7 @@ fn run() -> Result<()> {
     match cli.verb {
         Verb::Status => {
             let status = if let Some(d) = &adb {
-                d.status()?
+                d.status(&dir)?
             } else {
                 let windows = native::windows();
                 let locked = native::idle_state().ok().map(|(unlocked, _)| !unlocked);
@@ -712,9 +790,6 @@ fn run() -> Result<()> {
                     Value::Null
                 };
                 status["account"] = account;
-            } else {
-                status["signed_in"] = Value::Null;
-                status["account"] = Value::Null;
             }
             out(fmt, &status)?;
         }
@@ -959,10 +1034,16 @@ fn run() -> Result<()> {
             };
             native::guard(idle)?;
             let _slot = use_send_slot(&dir, &settings)?;
+            // A delivery claim needs a before/after difference: capture the room
+            // before Return and accept a read-back only from a frame that changed.
+            let baseline = native::capture(&w).ok().map(|f| digest(f.as_raw()));
             native::send(&w, &text, idle)?;
+            let delivery = verify_delivery(&settings, p, &w, &text, baseline.as_deref());
             out(
                 fmt,
-                &json!({"chat": chat, "enter_dispatched": true, "delivery_verified": false}),
+                &json!({"chat": chat, "text": text, "enter_dispatched": true,
+                    "delivery_verified": delivery.verified, "delivery_note": delivery.note,
+                    "delivery_wait_ms": delivery.waited_ms}),
             )?;
         }
         Verb::Doctor | Verb::Keys { .. } | Verb::Login { .. } | Verb::Setup { .. } => {
@@ -1045,6 +1126,24 @@ mod tests {
         };
         let windows = vec![window("Café", true), window("Cafe", false)];
         assert!(read_target(&PROFILES[0], &Settings::default(), "cafe", windows).is_err());
+    }
+
+    #[test]
+    fn read_back_verifies_only_the_newest_own_bubble() {
+        let cases = [
+            (readback_fixtures::MAC_WRAPPED_LINE, "회의는 3시에 회의실 B에서 합니다", true),
+            (readback_fixtures::MAC_REPLY_AFTER, "지금 갑니다", true),
+            (readback_fixtures::MAC_OLDER_IDENTICAL, "네", false),
+            (readback_fixtures::MAC_OTHER_SAID_IT, "테스트 통과", false),
+            (readback_fixtures::WINDOWS_SPACED_WRAP, "배포는 내일 아침에 합니다", true),
+            (readback_fixtures::WINDOWS_UNKNOWN_SIDE, "참석합니다", false),
+        ];
+        for (raw, sent, want) in cases {
+            let rows: Vec<Message> = serde_json::from_str(raw).expect("capture rows");
+            assert_eq!(newest_own_line_is(&rows, sent), want, "sent: {sent}");
+        }
+        assert!(!newest_own_line_is(&[], "anything"));
+        assert!(!newest_own_line_is(&serde_json::from_str::<Vec<Message>>(readback_fixtures::MAC_REPLY_AFTER).unwrap(), "  "));
     }
 
     #[test]

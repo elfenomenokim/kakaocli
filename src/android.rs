@@ -1,9 +1,10 @@
-use crate::{Message, normal, ocr};
+use crate::{Message, digest, normal, ocr, save, state_file};
 use anyhow::{Context, Result, bail, ensure};
 use quick_xml::{Reader, events::Event};
 use std::{
     collections::BTreeMap,
     io::Read,
+    path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -112,9 +113,107 @@ impl Device {
             .find_map(|l| l.trim().strip_prefix("versionName="))
             .map(str::to_string)
     }
-    pub fn status(&self) -> Result<serde_json::Value> {
+    pub fn status(&self, cache_dir: &Path) -> Result<serde_json::Value> {
         let proc = self.exec(&["pidof", PACKAGE])?;
-        Ok(serde_json::json!({"running":!proc.trim().is_empty(),"screen_locked":null}))
+        let running = !proc.trim().is_empty();
+        let mut status = serde_json::json!({"running": running, "screen_locked": null,
+            "signed_in": null, "account": null});
+        let account = if running {
+            match self.account() {
+                Some((name, email, phone)) => {
+                    let value = serde_json::json!({
+                        "name": name,
+                        "email": email,
+                        "phone": phone,
+                        "source": "settings_profile",
+                        "read_at": now_seconds(),
+                    });
+                    remember_account(cache_dir, self.serial(), &value);
+                    Some(value)
+                }
+                None => cached_account(cache_dir, self.serial()),
+            }
+        } else {
+            cached_account(cache_dir, self.serial())
+        };
+        if let Some(account) = account {
+            status["signed_in"] = serde_json::json!(true);
+            status["account"] = account;
+        }
+        Ok(status)
+    }
+    /// The signed-in account from KakaoTalk's own Settings profile block.
+    ///
+    /// Read-only: opens 더보기 → 전체 설정, reads the name, account line and
+    /// registered email, then goes back and restores the tab that was shown.
+    /// Nothing is typed. A locked phone or a missing profile block answers
+    /// `None` instead of a guess.
+    fn account(&self) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        self.prepare().ok()?;
+        let (w, h) = self.size();
+        let mut nodes = self.nodes().ok()?;
+        if more_tab(&nodes, w, h).is_none() {
+            // A cold launch or a room hides the tab bar. Wait out the launch
+            // before sending Back, so Back never leaves a starting app.
+            match self.wait_for(2500, |nodes| more_tab(nodes, w, h).is_some()) {
+                Some(ready) => nodes = ready,
+                None => {
+                    self.shell("input keyevent KEYCODE_BACK").ok()?;
+                    nodes = self.wait_for(2500, |nodes| more_tab(nodes, w, h).is_some())?;
+                }
+            }
+        }
+        let previous = selected_tab(&nodes);
+        let more = more_tab(&nodes, w, h)?;
+        self.tap(mid_x(more), mid_y(more)).ok()?;
+        let found = self.settings_account(w, h);
+        if let Some(label) = previous
+            && let Ok(nodes) = self.nodes()
+            && let Some(tab) = nodes.iter().find(|n| tab_label(&n.text) == Some(label))
+        {
+            let _ = self.tap(mid_x(tab), mid_y(tab));
+        }
+        found
+    }
+    /// Read the 전체 설정 screen's profile block and come back to the More tab.
+    fn settings_account(
+        &self,
+        w: i32,
+        h: i32,
+    ) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        // The dump itself takes about a second, so a fixed sleep can read the
+        // screen before the transition ends. Poll for the expected title instead.
+        let more = self.wait_for(2500, |nodes| nodes.iter().any(|n| n.text == "더보기"))?;
+        let gear = settings_button(&more, w, h)?;
+        let (x, y) = (mid_x(gear), mid_y(gear));
+        self.tap(x, y).ok()?;
+        let settings = self.wait_for(4000, |nodes| settings_screen(nodes, h))?;
+        let found = profile_account(&settings, h);
+        self.shell("input keyevent KEYCODE_BACK").ok()?;
+        std::thread::sleep(Duration::from_millis(700));
+        if let Ok(nodes) = self.nodes()
+            && !nodes.iter().any(|n| n.text == "더보기")
+        {
+            // A phone-verification sheet took the first Back.
+            let _ = self.shell("input keyevent KEYCODE_BACK");
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        found
+    }
+    /// Dump until `done` accepts the screen or the timeout passes.
+    fn wait_for(&self, timeout_ms: u64, done: impl Fn(&[Node]) -> bool) -> Option<Vec<Node>> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            if let Ok(nodes) = self.nodes()
+                && done(&nodes)
+            {
+                return Some(nodes);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
     fn nodes(&self) -> Result<Vec<Node>> {
         self.parse_nodes(true)
@@ -763,13 +862,144 @@ fn room_title_matches(title: &str, chat: &str) -> bool {
     }
 }
 
+/// A locked or closed phone answers from the account this device last showed.
+/// The desktop account cache uses the same seven-day bound.
+const ACCOUNT_CACHE_SECONDS: u64 = 7 * 24 * 60 * 60;
 
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
-/// Text rows in the left list column, one per row band, with their top y.
-/// The list column's left and top margins. A tablet's left rail is app chrome,
-/// so its rows start closer to the edge and at the very top.
-/// The 전체 chip to tap when another chip in its row is selected. Folder names
-/// are user data, so only the chip row geometry and `selected` decide.
+fn account_cache_key(serial: &str) -> String {
+    format!("android-{}-account.json", digest(serial.as_bytes()))
+}
+
+fn remember_account(dir: &Path, serial: &str, value: &serde_json::Value) {
+    let Ok(raw) = serde_json::to_string(value) else {
+        return;
+    };
+    if let Ok(mut f) = state_file(dir, &account_cache_key(serial)) {
+        let _ = save(&mut f, &raw);
+    }
+}
+
+/// The last successful profile read for this device, if it is under seven days
+/// old. The value is marked `cached` so a caller can tell it was not read now.
+fn cached_account(dir: &Path, serial: &str) -> Option<serde_json::Value> {
+    let mut raw = String::new();
+    std::fs::File::open(dir.join(account_cache_key(serial)))
+        .ok()?
+        .take(8192)
+        .read_to_string(&mut raw)
+        .ok()?;
+    let mut value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let read_at = value["read_at"].as_u64()?;
+    if now_seconds().saturating_sub(read_at) >= ACCOUNT_CACHE_SECONDS {
+        return None;
+    }
+    value["cached"] = serde_json::json!(true);
+    Some(value)
+}
+
+/// The bottom bar or left rail entry for 더보기 (a tab, not the toolbar menu).
+fn more_tab(nodes: &[Node], width: i32, height: i32) -> Option<&Node> {
+    nodes.iter().find(|n| {
+        (n.text == "더보기" || n.text.starts_with("더보기 탭"))
+            && (n.rect[2] <= width / 10 || n.rect[3] >= height * 90 / 100)
+    })
+}
+
+/// The tab a rail or bottom-bar node carries ("더보기 탭 업데이트 됨" → "더보기").
+fn tab_label(text: &str) -> Option<&'static str> {
+    ["친구", "채팅", "지금", "쇼핑", "더보기"]
+        .into_iter()
+        .find(|label| text == *label || text.starts_with(&format!("{label} 탭")))
+}
+
+/// The selected tab's label, so an account read can put the same tab back.
+fn selected_tab(nodes: &[Node]) -> Option<&'static str> {
+    nodes
+        .iter()
+        .find(|n| n.selected && tab_label(&n.text).is_some())
+        .and_then(|n| tab_label(&n.text))
+}
+
+/// The 전체 설정 button in the More screen's top bar.
+fn settings_button(nodes: &[Node], width: i32, height: i32) -> Option<&Node> {
+    nodes.iter().find(|n| {
+        n.text.starts_with("전체 설정") && n.rect[1] < height / 10 && n.rect[0] > width / 2
+    })
+}
+
+/// True when the open screen is KakaoTalk's 설정 screen (its title sits in the top bar).
+fn settings_screen(nodes: &[Node], height: i32) -> bool {
+    nodes
+        .iter()
+        .any(|n| n.text == "설정" && !n.desc_only && n.rect[3] < height / 10)
+}
+
+/// An account id line: an email, or a phone number with at least seven digits.
+fn is_account_id(s: &str) -> bool {
+    let s = s.trim();
+    if s.contains('@') && !s.contains(char::is_whitespace) && s.chars().any(char::is_alphanumeric) {
+        return true;
+    }
+    let digits = s.chars().filter(char::is_ascii_digit).count();
+    digits >= 7 && s.chars().all(|c| c.is_ascii_digit() || " +-()".contains(c))
+}
+
+/// The profile block at the top of KakaoTalk's Settings screen: the display name
+/// and the account id line (email or phone) directly under it. Both are required,
+/// so a promo card with unrelated text cannot be mistaken for an account.
+fn profile_account(
+    nodes: &[Node],
+    height: i32,
+) -> Option<(Option<String>, Option<String>, Option<String>)> {
+    let mut ids: Vec<usize> = (0..nodes.len())
+        .filter(|&i| {
+            let n = &nodes[i];
+            !n.desc_only && is_account_id(&n.text) && n.rect[1] < height * 40 / 100
+        })
+        .collect();
+    ids.sort_by_key(|&i| nodes[i].rect[1]);
+    let (name, id) = ids.into_iter().find_map(|i| {
+        let id = &nodes[i];
+        let j = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                !n.desc_only
+                    && !is_account_id(&n.text)
+                    && !matches!(n.text.as_str(), "설정" | "검색" | "관리" | "이전")
+                    && n.rect[0].abs_diff(id.rect[0]) <= 30
+                    && n.rect[3] <= id.rect[1]
+                    && id.rect[1] - n.rect[3] < 80
+            })
+            .max_by_key(|(_, n)| n.rect[3])
+            .map(|(j, _)| j)?;
+        Some((&nodes[j], id))
+    })?;
+    let email = profile_email(nodes).or_else(|| id.text.contains('@').then(|| id.text.clone()));
+    let phone = (!id.text.contains('@')).then(|| id.text.clone());
+    Some((Some(name.text.clone()), email, phone))
+}
+
+/// The registered email under the 카카오계정 row, when the account has one.
+fn profile_email(nodes: &[Node]) -> Option<String> {
+    let label = nodes.iter().find(|n| n.text == "카카오계정")?;
+    nodes
+        .iter()
+        .filter(|n| {
+            !n.desc_only
+                && n.text.contains('@')
+                && n.rect[1] >= label.rect[3] - 4
+                && n.rect[1] < label.rect[3] + 160
+        })
+        .min_by_key(|n| n.rect[1])
+        .map(|n| n.text.clone())
+}
 fn chip_all_index(nodes: &[Node]) -> Option<usize> {
     let i = nodes.iter().position(|n| n.text == "전체" && !n.selected)?;
     let all = &nodes[i];
@@ -952,6 +1182,16 @@ mod tests {
 
     const TABLET_CHATS: &str = include_str!("android_fixtures/tablet_chats.xml");
     const TABLET_FRIENDS: &str = include_str!("android_fixtures/tablet_friends.xml");
+    const PHONE_SETTINGS: &str = r#"<hierarchy>
+        <node package="com.kakao.talk" text="설정" bounds="[147,135][221,187]" />
+        <node package="com.kakao.talk" text="홍길동" bounds="[229,286][471,335]" />
+        <node package="com.kakao.talk" text="+82 10-0000-0000" bounds="[229,348][463,382]" />
+        <node package="com.kakao.talk" text="카카오계정" bounds="[84,450][236,498]" />
+        <node package="com.kakao.talk" text="sample@example.com" bounds="[84,512][372,548]" />
+    </hierarchy>"#;
+    const PHONE_MORE: &str = r#"<hierarchy>
+        <node package="com.kakao.talk" content-desc="전체 설정" bounds="[740,100][842,183]" />
+    </hierarchy>"#;
 
     #[test]
     fn tablet_chat_tab_and_folder_chip_come_from_the_dump() {
@@ -977,5 +1217,77 @@ mod tests {
         </hierarchy>"#;
         let nodes = parse_xml(xml, true).unwrap();
         assert!(!tab_selected(&nodes, false));
+    }
+
+    #[test]
+    fn settings_profile_block_is_the_account() {
+        let nodes = parse_xml(PHONE_SETTINGS, true).unwrap();
+        assert!(settings_screen(&nodes, 2316));
+        let (name, email, phone) = profile_account(&nodes, 2316).unwrap();
+        assert_eq!(name.as_deref(), Some("홍길동"));
+        assert_eq!(phone.as_deref(), Some("+82 10-0000-0000"));
+        assert_eq!(email.as_deref(), Some("sample@example.com"));
+    }
+
+    #[test]
+    fn more_screen_has_no_account_but_reaches_settings() {
+        let nodes = parse_xml(PHONE_MORE, true).unwrap();
+        assert!(profile_account(&nodes, 2316).is_none());
+        assert!(settings_button(&nodes, 904, 2316).is_some());
+        assert!(!settings_screen(&nodes, 2316));
+    }
+
+    #[test]
+    fn phone_tab_bar_is_found_and_restored_by_its_label() {
+        let xml = r#"<hierarchy>
+            <node package="com.kakao.talk" content-desc="친구 탭" bounds="[26,2141][194,2267]" selected="false" />
+            <node package="com.kakao.talk" content-desc="채팅 탭" bounds="[197,2141][365,2267]" selected="true" />
+            <node package="com.kakao.talk" content-desc="더보기 탭 업데이트 됨" bounds="[710,2141][878,2267]" selected="false" />
+        </hierarchy>"#;
+        let nodes = parse_xml(xml, true).unwrap();
+        let more = more_tab(&nodes, 904, 2316).unwrap();
+        assert_eq!(more.text, "더보기 탭 업데이트 됨");
+        assert_eq!(selected_tab(&nodes), Some("채팅"));
+    }
+
+    #[test]
+    fn android_account_cache_round_trips_and_expires() {
+        let dir = std::env::temp_dir().join(format!(
+            "kakaocli-android-account-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let value = serde_json::json!({
+            "name": "홍길동", "email": null, "phone": "+82 10-0000-0000",
+            "source": "settings_profile", "read_at": now_seconds(),
+        });
+        remember_account(&dir, "100.0.0.1:5555", &value);
+        let cached = cached_account(&dir, "100.0.0.1:5555").unwrap();
+        assert_eq!(cached["name"], "홍길동");
+        assert_eq!(cached["cached"], true);
+        assert!(cached_account(&dir, "100.0.0.2:5555").is_none());
+        let old = serde_json::json!({
+            "name": "홍길동", "read_at": now_seconds() - ACCOUNT_CACHE_SECONDS - 1,
+        });
+        remember_account(&dir, "old:5555", &old);
+        assert!(cached_account(&dir, "old:5555").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn email_account_line_is_not_stored_as_a_phone() {
+        let xml = r#"<hierarchy>
+            <node package="com.kakao.talk" text="설정" bounds="[147,135][221,187]" />
+            <node package="com.kakao.talk" text="홍길동" bounds="[229,286][471,335]" />
+            <node package="com.kakao.talk" text="sample@example.com" bounds="[229,348][463,382]" />
+        </hierarchy>"#;
+        let nodes = parse_xml(xml, true).unwrap();
+        let (name, email, phone) = profile_account(&nodes, 2316).unwrap();
+        assert_eq!(name.as_deref(), Some("홍길동"));
+        assert_eq!(email.as_deref(), Some("sample@example.com"));
+        assert!(phone.is_none());
+        assert!(is_account_id("+82 10-0000-0000"));
+        assert!(!is_account_id("0원"));
+        assert!(!is_account_id("최대 6% 적립 받기"));
     }
 }

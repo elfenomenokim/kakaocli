@@ -50,7 +50,7 @@ anyone sharing a password.
 - **Read only the visible conversation** of the one KakaoTalk window it was asked about.
 - **Refuse to send** until you set `send_enabled = true` in your config. `--dry-run` shows what would be sent without touching the app or the clipboard.
 - **Verify before it types.** Desktop: the exact room window must be the one named and the message field must be empty (it will not overwrite an unsent draft); the text is read back from the field before Enter. Android: the room must be an exact title row in Kakao's own share picker. All platforms: a cross-invocation rate limit, and on desktop an idle and unlocked-screen guard so it never types while you are using the machine.
-- **Never claim delivery it did not see.** A desktop send reports `enter_dispatched: true, delivery_verified: false`; an Android send reports `appeared` after reading the room back. Read the room afterwards if it matters.
+- **Never claim delivery it did not see.** After Return a desktop send reads the room back with local OCR and sets `delivery_verified: true` only when the newest own bubble is the exact sent text (seen within 2.5 s); otherwise it reports `false` with a `delivery_note` reason. An Android send reports `appeared` after reading the room back. Read the room afterwards if it matters.
 - **Keep secrets out of output.** Optional keys live in the OS credential store (or an owner-only file); `keys list` and `doctor` print where a key comes from, never the key.
 - **Stay local by default.** Optional cloud helpers (Gemini, Jev) are off until you add a key. Gemini transcription, if you enable it, uploads a cropped image of the conversation to Google; tie-break helpers receive only anonymous match features, never room names or message text.
 
@@ -166,7 +166,7 @@ What each platform checks before it sends:
 | Clipboard | not used (types keys) | pasted then restored; a non-text clipboard is never overwritten (text is typed instead) | not used |
 | Idle + unlocked-screen guard | ✓ | ✓ | refuses a secure-locked phone |
 | Rate limit (`send_interval_seconds`, `send_burst`) | ✓ | ✓ | ✓ |
-| Delivery confirmed | no (`delivery_verified: false`) | no | `appeared` read-back |
+| Delivery confirmed | room read-back (`delivery_verified`) | room read-back (`delivery_verified`) | `appeared` read-back |
 
 ## Where it works
 
@@ -255,14 +255,14 @@ Environment: `KAKAOTALK_ID` / `KAKAOTALK_PASSWORD` (login), `GEMINI_API_KEY`, `G
 - Windows send layout is verified against KakaoTalk 26.10.0.5364 only; other versions are read-only. macOS needs no per-version profile.
 - Small or low-contrast text, stickers and text inside images are not transcribed.
 - One desktop sign-in per account is Kakao's rule, not ours.
-- A send is one line (4000 UTF-16 units at most). Desktop sends do not confirm delivery.
+- A send is one line (4000 UTF-16 units at most). A desktop read-back sees only the visible conversation; without Screen Recording (macOS) or on a locked desktop it cannot verify and reports `delivery_verified: false` with the reason.
 - The macOS Intel build has no RapidOCR (Apple Vision still reads).
-- Android: tested only on the tablets above in portrait and on the Fold4 as described in its row. The CLI wakes the screen and may launch KakaoTalk; it does not defeat a secure lock.
+- Android: tested only on the tablets above in portrait and on the Fold4 as described in its row. The CLI wakes the screen and may launch KakaoTalk; it does not defeat a secure lock. The first account read needs the phone awake and unlocked; later reads (or a closed app) answer from the last cached profile, marked `cached`.
 - Linux has no desktop driver.
 
 ## Privacy
 
-Message text and screenshots are not saved. Incremental reads store a SHA-256 of the last recognized line per hashed chat key; the send-rate file holds one timestamp; the room index stores room and friend names in your config directory. On a desktop, `status` also caches the signed-in account's name, email and phone (read from the app's window on macOS, from the app's small account list on Windows — not chat data) in `account.json` next to the config for up to seven days. To run fully offline: cache the RapidOCR models once (or `--no-rapidocr`), set `KAKAOCLI_GEMINI_OCR=off`, and configure no cloud decision key.
+Message text and screenshots are not saved. Incremental reads store a SHA-256 of the last recognized line per hashed chat key; the send-rate file holds one timestamp; the room index stores room and friend names in your config directory. On a desktop, `status` also caches the signed-in account's name, email and phone (read from the app's window on macOS, from the app's small account list on Windows — not chat data) in `account.json` next to the config for up to seven days. Android `status` caches each device's last profile read beside the config, keyed by a hash of its adb serial, for up to seven days. To run fully offline: cache the RapidOCR models once (or `--no-rapidocr`), set `KAKAOCLI_GEMINI_OCR=off`, and configure no cloud decision key.
 
 ## Contributing
 
