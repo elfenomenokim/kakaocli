@@ -42,6 +42,7 @@
     "src/ffi/macos.rs",
     "src/ocr.rs",
     "src/provider.rs",
+    "src/readback_fixtures.rs",
     "src/rapidocr.rs",
     "src/setup.rs",
     "src/rapidocr_unavailable.rs",
