@@ -4,7 +4,25 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 `MAJOR.MINOR.PATCH`.
 
-## [Unreleased]
+## [0.1.3] - 2026-12-09
+
+### Changed
+
+- **No idle wait.** Reads, room opening and sends no longer wait for the PC to be unused; only a
+  locked screen stops input. `--idle-seconds` and `idle_seconds` are still accepted and change
+  nothing. `doctor` reports `idle_gate: "off"`.
+- **Windows opens a closed room through KakaoTalk's own search field.** The name is set in the
+  field in the background, and Enter is posted only when the first result matches it. KakaoTalk
+  shows the room briefly and the previous window is put back in front. A search the person has
+  typed is left alone. If search fails, the row double click and then a short foreground click
+  follow. Tested with a self chat on KakaoTalk 26.10.0.5364: opened, read and closed in about 7 s.
+- A read closes the room it opened. A room that was already open stays open.
+- Small Windows list windows are enlarged 3x for OCR, so more room names are read.
+
+### Fixed
+
+- Windows focus checks compare top-level windows, so a focused input box no longer reads as
+  another window.
 
 ### Added
 

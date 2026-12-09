@@ -31,10 +31,17 @@ pub fn ocr(_: &RgbImage) -> Result<Vec<Line>> {
 pub fn idle_state() -> Result<(bool, f64)> {
     unavailable()
 }
+/// Foreground visibility for `doctor`. Only Windows reports it.
+pub fn foreground_probe() -> serde_json::Value {
+    serde_json::Value::Null
+}
 pub fn guard(_: u64) -> Result<()> {
     unavailable()
 }
 pub fn start() -> Result<()> {
+    unavailable()
+}
+pub fn close_window(_: &Window) -> Result<()> {
     unavailable()
 }
 pub fn quit() -> Result<()> {

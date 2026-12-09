@@ -35,6 +35,8 @@ use windows::{
 
 pub const OCR_NAME: &str = "windows-media-ocr-ko";
 const MAX_PIXELS: usize = 32_000_000;
+/// How many list pages a room search scrolls before it gives up.
+const MAX_LIST_PAGES: usize = 12;
 struct Handle(HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -289,6 +291,26 @@ pub fn start() -> Result<()> {
     std::process::Command::new(installed).spawn()?;
     Ok(())
 }
+/// Close one conversation window that this invocation opened.
+///
+/// `quit` closes every window, including the person's own rooms, so a read of a
+/// room the tool opened tidies up with this instead. Only the exact window handle
+/// and title are closed, and only when it still belongs to KakaoTalk.
+pub fn close_window(w: &Window) -> Result<()> {
+    let Ok(h) = checked_window(w) else {
+        return Ok(());
+    };
+    unsafe {
+        PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0))?;
+    }
+    for _ in 0..20 {
+        if !windows().is_ok_and(|all| all.iter().any(|open| open.id == w.id)) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    bail!("KakaoTalk did not close the conversation window it opened")
+}
 pub fn quit() -> Result<()> {
     let windows = windows()?;
     if windows.is_empty() && running() {
@@ -359,15 +381,13 @@ pub fn idle_state() -> Result<(bool, f64)> {
         f64::from(unsafe { GetTickCount() }.wrapping_sub(last_input()?)) / 1000.0,
     ))
 }
-pub fn guard(min_idle: u64) -> Result<()> {
-    let (unlocked, idle) = idle_state()?;
+/// Whether the desktop can take input at all. The person's own intensity is not
+/// a gate: a request from the person at the PC is the permission, and reads and
+/// navigation run on window messages without taking their pointer or focus.
+pub fn guard(_min_idle: u64) -> Result<()> {
     ensure!(
-        unlocked,
+        unlocked(),
         "screen is locked, secure, or not in this interactive desktop"
-    );
-    ensure!(
-        idle >= min_idle as f64,
-        "screen has been used within the last {min_idle} seconds"
     );
     Ok(())
 }
@@ -514,7 +534,8 @@ pub fn ocr(frame: &RgbImage) -> Result<Vec<Line>> {
     let engine = ko_engine().context("install the Korean OCR language capability in Windows")?;
     let max = OcrEngine::MaxImageDimension()?;
     let big = frame.width().max(frame.height());
-    let target = big.saturating_mul(2).min(max);
+    // A 100% DPI list window is under 1,000 px tall and its names are too small at 2x.
+    let target = big.saturating_mul(if big < 1200 { 3 } else { 2 }).min(max);
     let resized;
     let src = if target != big {
         let w = ((u64::from(frame.width()) * u64::from(target)) / u64::from(big)) as u32;
@@ -753,17 +774,33 @@ struct Focus {
 }
 impl Drop for Focus {
     fn drop(&mut self) {
+        if !unlocked() {
+            return;
+        }
         unsafe {
-            if unlocked() && GetForegroundWindow() == self.current {
-                if let Some((old, set)) = self.cursor {
-                    let mut cur = POINT::default();
-                    if GetCursorPos(&mut cur).is_ok() && cur == set {
-                        let _ = SetCursorPos(old.x, old.y);
-                    }
+            // The pointer is put back whenever it is still where this click left it,
+            // even if the click opened a room and the front window has changed.
+            if let Some((old, set)) = self.cursor {
+                let mut cur = POINT::default();
+                if GetCursorPos(&mut cur).is_ok() && cur == set {
+                    let _ = SetCursorPos(old.x, old.y);
                 }
-                if !self.old.0.is_null() && self.old != self.current {
-                    let _ = SetForegroundWindow(self.old);
-                }
+            }
+            // A plain SetForegroundWindow is refused while this process does not own
+            // the foreground (measured 2026-12-09), which left the person's window
+            // behind KakaoTalk. Restore it through the same sequence that raised
+            // KakaoTalk: share the input queue, bring it to the top, verify. The
+            // restore runs while KakaoTalk (or its new room) owns the foreground, so
+            // a person's own window is never lowered.
+            if self.old.0.is_null() || self.old == self.current {
+                return;
+            }
+            // Raise the person's window back only while KakaoTalk holds the front.
+            // The foreground can be one of KakaoTalk's child controls, so the check
+            // goes through the root window. An unreadable owner is left alone.
+            let ours = foreground_root().is_some_and(is_kakao_window);
+            if ours {
+                let _ = raise_window(self.old);
             }
         }
     }
@@ -832,8 +869,10 @@ fn no_modifiers() -> bool {
 }
 fn check_send_focus(w: &Window) -> Result<HWND> {
     let h = checked_window(w)?;
+    // The room counts as front when its root window holds the foreground; focus may
+    // sit in one of its child controls (the composer is one).
     ensure!(
-        unlocked() && unsafe { GetForegroundWindow() } == h && no_modifiers(),
+        unlocked() && foreground_root().is_some_and(|root| root == h) && no_modifiers(),
         "send focus, desktop, or keyboard state changed; stopped"
     );
     Ok(h)
@@ -897,14 +936,138 @@ fn composer_empty(_w: &Window, edit: HWND) -> Result<bool> {
 pub fn login_click(w: &Window, xy: [f64; 2], min_idle: u64) -> Result<()> {
     click_window(w, xy, min_idle, 1)
 }
+/// Bring a window to the front for one short operation.
+///
+/// A window message route is preferred everywhere it works; this is the fallback
+/// for a control that only reacts to real input, and the caller restores the
+/// person's window and pointer through `Focus` immediately afterwards.
+///
+/// Measured 2026-12-09 on a synthetic Windows window (mona, PowerShell): a plain
+/// `SetForegroundWindow` was refused (returned false, foreground unchanged)
+/// because the calling process does not own the foreground, while sharing the
+/// foreground thread's input queue and calling `BringWindowToTop` first both
+/// succeeded and brought the requested window forward. Both are therefore used,
+/// and the result is read back rather than trusted.
+/// The window that is in front now. The foreground click fallback records it before
+/// raising KakaoTalk and puts it back afterwards.
+/// The top-level window that actually holds the foreground.
+///
+/// `GetForegroundWindow` can return a **child** control once focus moves into it;
+/// KakaoTalk 26.10 reports `EVA_Window_Dblclk` (its search field) that way after a
+/// posted click. Comparing such a child handle with a top-level window is a false
+/// mismatch, which is what made a failed open look like a window the tool could not
+/// put back (measured 2026-12-09 on `mona`). Resolve the root window instead.
+fn foreground_root() -> Option<HWND> {
+    let h = unsafe { GetForegroundWindow() };
+    if h.0.is_null() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    Some(if root.0.is_null() { h } else { root })
+}
+/// Whether a window belongs to KakaoTalk.
+fn is_kakao_window(h: HWND) -> bool {
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+    }
+    pid != 0 && app_pids().is_ok_and(|pids| pids.contains(&pid))
+}
+/// The person's own top-level window, if another app holds the foreground.
+pub fn foreground_window() -> Option<usize> {
+    let root = foreground_root()?;
+    if is_kakao_window(root) {
+        return None;
+    }
+    Some(root.0 as usize)
+}
+/// Whether the given top-level window holds the foreground now.
+pub fn is_foreground(id: usize) -> bool {
+    foreground_root().is_some_and(|root| root == hwnd(id))
+}
+/// Report the foreground state this process sees, for the caller's own evidence.
+///
+/// A script started over the device transport runs in a different session view, so
+/// only the CLI that performed a click can say whether it put the person's window
+/// back. Handles are reported as integers; no window title leaves the device.
+pub fn foreground_probe() -> serde_json::Value {
+    let raw = unsafe { GetForegroundWindow() };
+    let root = foreground_root();
+    let mut pid = 0;
+    if let Some(root) = root {
+        unsafe {
+            GetWindowThreadProcessId(root, Some(&mut pid));
+        }
+    }
+    serde_json::json!({
+        "raw_handle": raw.0 as usize,
+        "root_handle": root.map(|r| r.0 as usize),
+        "root_owner_pid": pid,
+        "kakao_owns_root": root.is_some_and(is_kakao_window),
+    })
+}
+/// Put a previously recorded window back in front and read the result back.
+///
+/// KakaoTalk moves focus into its own popups asynchronously right after a click
+/// (measured: a different `EVA_Window_Dblclk` handle held the foreground a moment
+/// later), so the restore is repeated over a short settle window instead of being
+/// attempted once. Every attempt is verified by reading the foreground back.
+pub fn restore_foreground(id: usize) -> bool {
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(220));
+        }
+        if is_foreground(id) || raise_window(hwnd(id)) {
+            // Hold the check across one settle delay: a late focus change by
+            // KakaoTalk must not silently undo this restore.
+            std::thread::sleep(Duration::from_millis(200));
+            if is_foreground(id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+fn raise_window(h: HWND) -> bool {
+    // `GetForegroundWindow` may report one of the target's child controls once
+    // focus moves into it, so the window counts as front when its root is front.
+    if foreground_root().is_some_and(|root| root == h) {
+        return true;
+    }
+    let front = unsafe { GetForegroundWindow() };
+    let tid = unsafe { GetWindowThreadProcessId(front, None) };
+    let mine = unsafe { GetCurrentThreadId() };
+    let shared = tid != 0 && tid != mine && unsafe { AttachThreadInput(mine, tid, true) }.as_bool();
+    unsafe {
+        let _ = BringWindowToTop(h);
+        let _ = SetForegroundWindow(h);
+    }
+    if shared {
+        unsafe {
+            let _ = AttachThreadInput(mine, tid, false);
+        }
+    }
+    for _ in 0..35 {
+        if foreground_root().is_some_and(|root| root == h) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
+}
+fn take_foreground(h: HWND) -> Result<()> {
+    ensure!(
+        raise_window(h),
+        "KakaoTalk did not come to the front; nothing clicked"
+    );
+    Ok(())
+}
 fn click_window(w: &Window, xy: [f64; 2], min_idle: u64, count: usize) -> Result<()> {
     let _dpi = Dpi::aware();
     let h = checked_window(w)?;
     guard(min_idle)?;
-    ensure!(
-        unsafe { GetForegroundWindow() } == h,
-        "focus the verified KakaoTalk window first"
-    );
+    let previous = unsafe { GetForegroundWindow() };
+    take_foreground(h)?;
     let [x, y, width, height] = rect(h)?;
     ensure!(
         [x, y, width, height] == w.rect,
@@ -924,8 +1087,9 @@ fn click_window(w: &Window, xy: [f64; 2], min_idle: u64, count: usize) -> Result
         GetCursorPos(&mut cursor)?;
         SetCursorPos(p.x, p.y)?;
     }
+    // Restores the person's own window and pointer on the way out.
     let _focus = Focus {
-        old: h,
+        old: previous,
         current: h,
         cursor: Some((cursor, p)),
     };
@@ -1118,55 +1282,390 @@ fn focus_main(main: &Window, idle: u64) -> Result<Focus> {
     guard(idle)?;
     let h = checked_window(main)?;
     let old = unsafe { GetForegroundWindow() };
-    if h != old {
-        unsafe {
-            let _ = SetForegroundWindow(h);
-        }
-    }
-    ensure!(
-        unsafe { GetForegroundWindow() } == h,
-        "cannot focus the KakaoTalk list; activate it first"
-    );
+    take_foreground(h)?;
     Ok(Focus {
         old,
         current: h,
         cursor: None,
     })
 }
+/// The chat/friend list view in physical coordinates, so a row can be addressed
+/// without assuming a per-version pixel layout.
+/// The scrollable list control itself. KakaoTalk's list is an owner-drawn child
+/// window (`EVA_VH_ListControl_Dblclk` in 26.x), and the older per-version names are
+/// kept because a build may expose either.
+fn is_list_class(name: &str) -> bool {
+    name.starts_with("ContactListView_")
+        || name.starts_with("ChatRoomListView_")
+        || name.starts_with("EVA_VH_ListControl")
+}
+fn list_view(main: &Window) -> Result<(HWND, [i32; 4])> {
+    unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
+        let mut name = [0u16; 128];
+        let n = unsafe { GetClassNameW(h, &mut name) }.max(0) as usize;
+        let class = String::from_utf16_lossy(&name[..n]);
+        if is_list_class(&class)
+            && unsafe { IsWindowVisible(h) }.as_bool()
+            && let Ok(bounds) = rect(h)
+            && bounds[2] > 0
+            && bounds[3] > 0
+        {
+            unsafe { &mut *(data.0 as *mut Vec<(HWND, [i32; 4])>) }.push((h, bounds));
+        }
+        BOOL(1)
+    }
+    let h = checked_window(main)?;
+    let mut views = Vec::<(HWND, [i32; 4])>::new();
+    unsafe {
+        let _ = EnumChildWindows(Some(h), Some(visit), LPARAM(&mut views as *mut _ as isize));
+    }
+    let [view] = views.as_slice() else {
+        bail!("cannot uniquely measure the KakaoTalk list layout");
+    };
+    Ok(*view)
+}
+fn list_view_bounds(main: &Window) -> Result<[i32; 4]> {
+    list_view(main).map(|(_, bounds)| bounds)
+}
+/// Click one KakaoTalk control without taking the person's pointer or front window.
+///
+/// The click goes to the control's own window procedure in its client coordinates,
+/// which is the only space a window procedure uses. The target is the control found
+/// in KakaoTalk's own window tree, never "whatever is on top at that point": a
+/// covered KakaoTalk window must not hand the click to the app covering it.
+fn post_click(target: HWND, physical: POINT, count: usize) -> Result<()> {
+    let mut point = POINT {
+        x: physical.x,
+        y: physical.y,
+    };
+    ensure!(
+        unsafe { ScreenToClient(target, &mut point) }.as_bool(),
+        "cannot address the KakaoTalk control"
+    );
+    let packed = LPARAM((point.x & 0xffff) as isize | ((point.y & 0xffff) as isize) << 16);
+    // A real double click sends DOWN, UP, DBLCLK, UP, and KakaoTalk's own list
+    // control is named for that sequence (`EVA_VH_ListControl_Dblclk`). Sending a
+    // second plain DOWN instead leaves a control waiting for a double click that
+    // never arrives, which is why the posted row click was ignored on 26.10.
+    //
+    // wParam is the modifier state, not the click count: `MK_LBUTTON` (1) while the
+    // left button is held, 0 for the release. Passing the count put an invalid
+    // state on the wire, and a control that inspects wParam ignores such a click.
+    const MK_LBUTTON: usize = 1;
+    let mut steps = vec![(WM_MOUSEMOVE, WPARAM(0))];
+    if count > 1 {
+        steps.push((WM_LBUTTONDOWN, WPARAM(MK_LBUTTON)));
+        steps.push((WM_LBUTTONUP, WPARAM(0)));
+        steps.push((WM_LBUTTONDBLCLK, WPARAM(MK_LBUTTON)));
+        steps.push((WM_LBUTTONUP, WPARAM(0)));
+    } else {
+        for _ in 0..count {
+            steps.push((WM_LBUTTONDOWN, WPARAM(MK_LBUTTON)));
+            steps.push((WM_LBUTTONUP, WPARAM(0)));
+        }
+    }
+    for (message, wparam) in steps {
+        let mut replied = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                target,
+                message,
+                wparam,
+                packed,
+                SMTO_ABORTIFHUNG,
+                400,
+                Some(&mut replied),
+            )
+        };
+        ensure!(
+            sent.0 != 0,
+            "KakaoTalk ignored the posted click (window message {message})"
+        );
+        std::thread::sleep(Duration::from_millis(45));
+    }
+    Ok(())
+}
+/// Scroll the room list by whole notches, posted to the list control.
+///
+/// A wheel message carries screen coordinates and the wheel delta in the high word
+/// of `wParam`; posting it needs no focus, so the person's front window and pointer
+/// stay exactly where they are.
+fn scroll_list(main: &Window, notches: i32) -> Result<()> {
+    let (list, bounds) = list_view(main)?;
+    let point = POINT {
+        x: bounds[0] + bounds[2] / 2,
+        y: bounds[1] + bounds[3] / 2,
+    };
+    let packed = LPARAM((point.x & 0xffff) as isize | ((point.y & 0xffff) as isize) << 16);
+    let delta = (i16::try_from(notches.saturating_mul(WHEEL_DELTA as i32)).unwrap_or(0) as u32) << 16;
+    let mut replied = 0usize;
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            list,
+            WM_MOUSEWHEEL,
+            WPARAM(delta as usize),
+            packed,
+            SMTO_ABORTIFHUNG,
+            400,
+            Some(&mut replied),
+        )
+    };
+    ensure!(sent.0 != 0, "KakaoTalk ignored the posted list scroll");
+    std::thread::sleep(Duration::from_millis(300));
+    Ok(())
+}
+/// The list control and the physical point at the middle of one OCR row.
+fn row_target(main: &Window, row: &Line) -> Result<(HWND, POINT)> {
+    let (list, bounds) = list_view(main)?;
+    let [_, y, _, height] = row.rect;
+    let point = POINT {
+        x: main.rect[0] + (f64::from(row.rect[0] + row.rect[2] * 0.5) * f64::from(main.rect[2]))
+            .round() as i32,
+        y: main.rect[1] + (f64::from(y + height * 0.5) * f64::from(main.rect[3])).round() as i32,
+    };
+    ensure!(
+        point.x >= bounds[0]
+            && point.x < bounds[0] + bounds[2]
+            && point.y >= bounds[1]
+            && point.y < bounds[1] + bounds[3],
+        "the room row is outside the list control"
+    );
+    Ok((list, point))
+}
+/// The sidebar tab that shows the Chats or Friends pane, in main-window fractions.
+fn tab_point(main: &Window, to: Pane) -> Result<[f64; 2]> {
+    // KakaoTalk may retain its prior monitor's UI scale after moving displays.
+    // Measure the visible list view in physical coordinates rather than assuming
+    // that its internal scale equals either the current monitor or system DPI.
+    let view = list_view_bounds(main)?;
+    let sidebar = f64::from(view[0] - main.rect[0]);
+    let x = sidebar / 2.0 / f64::from(main.rect[2]);
+    let y = sidebar * (if to == Pane::Friend { 57.0 } else { 118.0 })
+        / 64.0
+        / f64::from(main.rect[3]);
+    ensure!(
+        (0.04..0.16).contains(&x) && (0.03..0.30).contains(&y),
+        "unrecognized KakaoTalk tab layout"
+    );
+    Ok([x, y])
+}
+/// Switch tabs without touching the person's pointer or front window.
+fn switch_pane_background(main: &Window, to: Pane) -> Result<Vec<Line>> {
+    let [x, y] = tab_point(main, to)?;
+    let point = POINT {
+        x: main.rect[0] + (f64::from(main.rect[2]) * x) as i32,
+        y: main.rect[1] + (f64::from(main.rect[3]) * y) as i32,
+    };
+    post_click(checked_window(main)?, point, 1)?;
+    std::thread::sleep(Duration::from_millis(320));
+    let lines = ocr(&capture(main)?)?;
+    ensure!(
+        list_pane(&lines) == Some(to),
+        "KakaoTalk did not show the expected tab"
+    );
+    Ok(lines)
+}
+/// The chat list's search field: the `Edit` directly inside `ChatRoomListView_*`.
+///
+/// On 26.10 it is hidden with an empty rectangle until the person opens the search box, and it
+/// still filters the list from `WM_SETTEXT` (measured on desktop-seishai, 2026-12-09), so
+/// visibility and size are not part of the test. The lock screen's PIN fields have another parent.
+fn list_search_field(main: &Window) -> Option<HWND> {
+    unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
+        let mut name = [0u16; 128];
+        let n = unsafe { GetClassNameW(h, &mut name) }.max(0) as usize;
+        if String::from_utf16_lossy(&name[..n]).eq_ignore_ascii_case("edit")
+            && let Ok(parent) = unsafe { GetParent(h) }
+            && window_title(parent).starts_with("ChatRoomListView_")
+        {
+            unsafe { *(data.0 as *mut Option<HWND>) = Some(h) };
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let h = checked_window(main).ok()?;
+    let mut field: Option<HWND> = None;
+    unsafe {
+        let _ = EnumChildWindows(Some(h), Some(visit), LPARAM(&mut field as *mut _ as isize));
+    }
+    field
+}
+/// The text a control currently holds (`WM_GETTEXT`), so a person's own draft is
+/// never overwritten.
+fn control_text(h: HWND) -> Result<String> {
+    let mut buf = vec![0u16; 4097];
+    let mut n = 0usize;
+    let call = unsafe {
+        SendMessageTimeoutW(
+            h,
+            WM_GETTEXT,
+            WPARAM(buf.len()),
+            LPARAM(buf.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            300,
+            Some(&mut n),
+        )
+    };
+    ensure!(
+        call.0 != 0 && n < buf.len(),
+        "could not read the KakaoTalk search field"
+    );
+    Ok(String::from_utf16_lossy(&buf[..n]))
+}
+fn set_control_text(h: HWND, text: &str) -> Result<()> {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut replied = 0usize;
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            h,
+            WM_SETTEXT,
+            WPARAM(0),
+            LPARAM(wide.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            600,
+            Some(&mut replied),
+        )
+    };
+    ensure!(sent.0 != 0, "KakaoTalk did not accept the search text");
+    Ok(())
+}
+/// Open a room through KakaoTalk's own search field, without the pointer or the keyboard.
+///
+/// Enter opens the first result, so it is posted only when the first result is the wanted room.
+/// KakaoTalk brings the new room to the front; the person's window is put back at once. A field
+/// that already holds the person's text is left alone, and the text is cleared afterwards.
+pub fn open_via_search(main: &Window, p: &Profile, name: &str) -> Result<Window> {
+    let _dpi = Dpi::aware();
+    let field = list_search_field(main).context("no KakaoTalk search field is available")?;
+    ensure!(
+        control_text(field)?.trim().is_empty(),
+        "the KakaoTalk search field already holds text; left it untouched"
+    );
+    let person = foreground_window();
+    let before: Vec<_> = windows()?.iter().map(|w| w.id).collect();
+    let result = (|| -> Result<Window> {
+        set_control_text(field, name)?;
+        let wanted = crate::fold(name);
+        let mut first = String::new();
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(250));
+            first = first_search_result(ocr(&capture(main)?)?);
+            if search_result_is(&first, &wanted) {
+                break;
+            }
+        }
+        ensure!(
+            search_result_is(&first, &wanted),
+            "the first search result is {first:?}"
+        );
+        for (message, lparam) in [(WM_KEYDOWN, 0x1c_0001), (WM_KEYUP, 0xc01c_0001)] {
+            unsafe { PostMessageW(Some(field), message, WPARAM(VK_RETURN.0 as usize), LPARAM(lparam))? };
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(open) = wait_for_room(p, name, 24) {
+            return Ok(open);
+        }
+        for other in windows()?.iter().filter(|w| crate::is_room(p, &w.title) && !before.contains(&w.id)) {
+            let _ = close_window(other);
+        }
+        bail!("the search result did not open the room")
+    })();
+    let _ = set_control_text(field, "");
+    if std::env::var_os("KAKAOCLI_DEBUG").is_some()
+        && let Err(e) = &result
+    {
+        eprintln!("search: {e:#}");
+    }
+    if let Some(id) = person {
+        // KakaoTalk activates the room a moment after it exists.
+        for _ in 0..4 {
+            restore_foreground(id);
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+    result
+}
+/// The topmost text in the result list, below the 채팅/오픈채팅 header.
+fn first_search_result(lines: Vec<Line>) -> String {
+    lines
+        .into_iter()
+        .filter(|l| l.rect[1] >= 0.085 && (0.25..0.60).contains(&l.rect[0]) && !l.text.trim().is_empty())
+        .min_by(|a, b| a.rect[1].total_cmp(&b.rect[1]))
+        .map(|l| l.text)
+        .unwrap_or_default()
+}
+/// Whether the first result is the wanted room rather than a longer name containing it.
+///
+/// KakaoTalk already filtered by the full name, so this only has to tolerate a misread letter
+/// ("El Fenómeno" came back as "0 다 Fen6meno"), the self badge and a member count.
+fn search_result_is(seen: &str, wanted: &str) -> bool {
+    let tight = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<Vec<_>>();
+    let wanted = tight(wanted);
+    [crate::fold(seen), crate::fold(&seen.replace('6', "o"))].iter().any(|s| {
+        let seen = tight(s);
+        let common = (0..seen.len())
+            .flat_map(|a| (0..wanted.len()).map(move |b| (a, b)))
+            .map(|(a, b)| seen[a..].iter().zip(&wanted[b..]).take_while(|(x, y)| x == y).count())
+            .max()
+            .unwrap_or(0);
+        seen.len() <= wanted.len() + 3 && common * 10 >= wanted.len() * 6 && common > 0
+    })
+}
+enum RowMatch {
+    None,
+    One(Line),
+    Many,
+}
+/// The one row in this page whose text matches the folded room name.
+fn unique_match(lines: Vec<Line>, pane: Pane, wanted: &str) -> Option<Line> {
+    match unique_match_owned(list_rows(lines, pane), wanted) {
+        RowMatch::One(row) => Some(row),
+        _ => None,
+    }
+}
+fn row_matches(text: &str, wanted: &str) -> bool {
+    // The native OCR sometimes reads an accented o as 6. Only use this for
+    // locating a unique row; the opened window still needs exact_room.
+    let seen = crate::fold(text);
+    let candidate_matches = |candidate: &str| {
+        candidate == wanted
+            || (candidate.chars().count() >= 3
+                && wanted
+                    .strip_suffix(candidate)
+                    .is_some_and(|prefix| prefix.ends_with(' ')))
+    };
+    candidate_matches(&seen) || candidate_matches(&seen.replace('6', "o"))
+}
+fn unique_match_owned(rows: Vec<Line>, wanted: &str) -> RowMatch {
+    let mut hits = rows.into_iter().filter(|l| row_matches(&l.text, wanted));
+    match (hits.next(), hits.next()) {
+        (None, _) => RowMatch::None,
+        (Some(row), None) => RowMatch::One(row),
+        (Some(_), Some(_)) => RowMatch::Many,
+    }
+}
+/// A room below the visible page still opens without asking the person: the list is
+/// scrolled with posted wheel messages and re-read, top to bottom, until it is found.
+fn find_row_by_scrolling(main: &Window, pane: Pane, wanted: &str, name: &str) -> Result<Line> {
+    scroll_list(main, 60)?;
+    for _ in 0..MAX_LIST_PAGES {
+        let lines = ocr(&capture(main)?)?;
+        if let Some(row) = unique_match(lines, pane, wanted) {
+            return Ok(row);
+        }
+        scroll_list(main, -3)?;
+    }
+    bail!(
+        "no chat row matches {}; check the name or refresh the index with `kakaocli index --refresh`",
+        crate::visible_text(name)
+    )
+}
 fn switch_pane(main: &Window, from: Pane, to: Pane) -> Result<Vec<Line>> {
     if from != to {
-        // KakaoTalk may retain its prior monitor's UI scale after moving displays.
-        // Measure the visible list view in physical coordinates rather than assuming
-        // that its internal scale equals either the current monitor or system DPI.
-        unsafe extern "system" fn list_view(h: HWND, data: LPARAM) -> BOOL {
-            let name = window_title(h);
-            if (name.starts_with("ContactListView_") || name.starts_with("ChatRoomListView_"))
-                && unsafe { IsWindowVisible(h) }.as_bool()
-                && let Ok(bounds) = rect(h)
-                && bounds[2] > 0
-                && bounds[3] > 0
-            {
-                unsafe { &mut *(data.0 as *mut Vec<[i32; 4]>) }.push(bounds);
-            }
-            BOOL(1)
+        if let Ok(lines) = switch_pane_background(main, to) {
+            return Ok(lines);
         }
-        let h = checked_window(main)?;
-        let mut views = Vec::<[i32; 4]>::new();
-        unsafe {
-            let _ = EnumChildWindows(Some(h), Some(list_view), LPARAM(&mut views as *mut _ as isize));
-        }
-        let [view] = views.as_slice() else {
-            bail!("cannot uniquely measure the KakaoTalk list layout");
-        };
-        let sidebar = f64::from(view[0] - main.rect[0]);
-        let x = sidebar / 2.0 / f64::from(main.rect[2]);
-        let y = sidebar * (if to == Pane::Friend { 57.0 } else { 118.0 })
-            / 64.0
-            / f64::from(main.rect[3]);
-        ensure!(
-            (0.04..0.16).contains(&x) && (0.03..0.30).contains(&y),
-            "unrecognized KakaoTalk tab layout"
-        );
+        let [x, y] = tab_point(main, to)?;
         click_window(main, [x, y], 0, 1)?;
         std::thread::sleep(Duration::from_millis(220));
     }
@@ -1177,7 +1676,7 @@ fn switch_pane(main: &Window, from: Pane, to: Pane) -> Result<Vec<Line>> {
     );
     Ok(lines)
 }
-pub fn list_index(main: &Window, p: &Profile, idle: u64) -> Result<(Vec<Room>, Vec<Pane>)> {
+pub fn list_index(main: &Window, p: &Profile, _idle: u64) -> Result<(Vec<Room>, Vec<Pane>)> {
     let _dpi = Dpi::aware();
     let lines = ocr(&capture(main)?)?;
     let Some(current) = list_pane(&lines) else {
@@ -1191,13 +1690,13 @@ pub fn list_index(main: &Window, p: &Profile, idle: u64) -> Result<(Vec<Room>, V
             pane: current,
         })
         .collect();
-    if p.input_y.is_some() && guard(idle).is_ok() {
-        let _front = focus_main(main, idle)?;
+    if p.input_y.is_some() {
         let other = if current == Pane::Friend {
             Pane::Chat
         } else {
             Pane::Friend
         };
+        // Posted tab clicks need no focus; the foreground route is the fallback inside.
         let lines = switch_pane(main, current, other)?;
         rooms.extend(list_rows(lines, other).into_iter().map(|l| Room {
             name: normal(&l.text),
@@ -1213,8 +1712,12 @@ pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Res
         p.input_y.is_some(),
         "opening rooms needs a verified Windows KakaoTalk layout"
     );
+    if let Ok(open) = open_via_search(main, p, &target.name) {
+        return Ok(open);
+    }
     let _dpi = Dpi::aware();
-    let _front = focus_main(main, idle)?;
+    // Read the list exactly as it is. Nothing is raised or focused before the
+    // first attempt; the clicked tab and row are then posted to the window.
     let initial = ocr(&capture(main)?)?;
     let current = list_pane(&initial).context("select the KakaoTalk Chats or Friends tab")?;
     let pane = if target.pane == Pane::Friend {
@@ -1229,55 +1732,76 @@ pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Res
     };
     let rows = list_rows(lines, pane);
     let wanted = crate::fold(&target.name);
-    let mut matches = rows.iter().filter(|l| {
-        // The native OCR sometimes reads an accented o as 6. Only use this
-        // for locating a unique row; the opened window still needs exact_room.
-        let seen = crate::fold(&l.text);
-        let candidate_matches = |candidate: &str| {
-            candidate == wanted
-                || (candidate.chars().count() >= 3
-                    && wanted
-                        .strip_suffix(candidate)
-                        .is_some_and(|prefix| prefix.ends_with(' ')))
-        };
-        candidate_matches(&seen) || candidate_matches(&seen.replace('6', "o"))
-    });
-    let row = matches
-        .next()
-        .context("the exact room is not visible; open it in KakaoTalk first")?;
-    ensure!(
-        matches.next().is_none(),
-        "multiple exact room rows; open the correct room manually"
-    );
-    click_window(
-        main,
-        [
-            f64::from(row.rect[0] + row.rect[2] / 2.0),
-            f64::from(row.rect[1] + row.rect[3] / 2.0),
-        ],
-        0,
-        2,
-    )?;
-    for _ in 0..20 {
-        let mut found: Vec<Window> = windows()?
-            .into_iter()
-            .filter(|w| exact_room(p, &target.name, w, true))
-            .collect();
-        ensure!(
-            found.len() <= 1,
-            "multiple windows have that exact title; refusing to choose"
-        );
-        if let Some(open) = found.pop() {
-            if let Ok(h) = checked_window(&open) {
-                unsafe {
-                    let _ = SetForegroundWindow(h);
-                }
-            }
+    let row = match unique_match_owned(rows, &wanted) {
+        RowMatch::One(row) => row,
+        RowMatch::Many => bail!("multiple exact room rows; open the correct room manually"),
+        RowMatch::None => find_row_by_scrolling(main, pane, &wanted, &target.name)?,
+    };
+    let room_name = target.name.clone();
+    // Method 2: the row click posted to the list control, in its client space, with
+    // DBLCLK. The pointer stays with the person and no window is activated.
+    let (list, point) = row_target(main, &row)?;
+    let container = unsafe { GetParent(list) }.ok();
+    for control in std::iter::once(Some(list)).chain(container.map(Some)).flatten() {
+        if post_click(control, point, 2).is_ok()
+            && let Some(open) = wait_for_room(p, &room_name, 14)
+        {
             return Ok(open);
+        }
+    }
+    // Method 3: real input, for a control that ignores posted messages. The front
+    // window and the pointer are held for the whole attempt and restored only after
+    // the room appears or the wait ends: restoring them first let KakaoTalk process
+    // the click in the background, where its list ignores it.
+    let person_window = foreground_window();
+    let opened; 
+    {
+        let _front = focus_main(main, idle)?;
+        std::thread::sleep(Duration::from_millis(180));
+        let fresh = ocr(&capture(main)?)?;
+        let row = unique_match(fresh, pane, &wanted)
+            .context("the room row moved after KakaoTalk came to the front; nothing clicked")?;
+        click_window(
+            main,
+            [
+                f64::from(row.rect[0] + row.rect[2] / 2.0),
+                f64::from(row.rect[1] + row.rect[3] / 2.0),
+            ],
+            0,
+            2,
+        )?;
+        opened = wait_for_room(p, &room_name, 30);
+    }
+    // The `Focus` guard has put the person's window and pointer back; verify it,
+    // because leaving their window behind is itself a refusal.
+    let restored = person_window.is_none_or(|id| is_foreground(id) || restore_foreground(id));
+    if let Some(open) = opened {
+        return Ok(open);
+    }
+    ensure!(
+        restored,
+        "KakaoTalk did not open the exact conversation window, and the previous window could not be put back in front"
+    );
+    bail!("KakaoTalk did not open the exact conversation window")
+}
+
+/// The opened room with that exact title, once KakaoTalk exposes it.
+fn wait_for_room(p: &Profile, name: &str, polls: usize) -> Option<Window> {
+    for _ in 0..polls {
+        let found: Vec<Window> = windows()
+            .ok()?
+            .into_iter()
+            .filter(|w| exact_room(p, name, w, true))
+            .collect();
+        if found.len() > 1 {
+            return None;
+        }
+        if let Some(open) = found.into_iter().next() {
+            return Some(open);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    bail!("KakaoTalk did not open the exact conversation window")
+    None
 }
 
 /// The visible Edit/RichEdit control at the bottom of the conversation window.

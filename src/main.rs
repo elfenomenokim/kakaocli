@@ -71,7 +71,7 @@ struct Cli {
     /// Do not use Gemini to transcribe this conversation.
     #[arg(long, global = true)]
     no_gemini: bool,
-    /// Override the idle threshold, in seconds (minimum 1).
+    /// Accepted for compatibility only; nothing waits for the screen to be idle.
     #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
     idle_seconds: Option<u64>,
     #[arg(long, global = true, value_enum, default_value_t = Format::Text, conflicts_with = "json")]
@@ -166,6 +166,8 @@ struct Settings {
     agent_only: bool,
     #[serde(skip)]
     no_gemini: bool,
+    /// Kept so an existing config.toml still parses; the idle rule it configured is gone.
+    #[allow(dead_code)]
     idle_seconds: u64,
     native_ocr_timeout_ms: u64,
     send_interval_seconds: u64,
@@ -199,10 +201,8 @@ impl Settings {
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
         };
         ensure!(
-            s.idle_seconds >= 1
-                && s.send_interval_seconds >= 1
-                && (1..=100).contains(&s.send_burst),
-            "idle_seconds/send_interval_seconds must be positive and send_burst must be 1–100"
+            s.send_interval_seconds >= 1 && (1..=100).contains(&s.send_burst),
+            "send_interval_seconds must be positive and send_burst must be 1–100"
         );
         ensure!(
             (1..=60_000).contains(&s.native_ocr_timeout_ms),
@@ -614,8 +614,9 @@ fn run() -> Result<()> {
     if !cli.android {
         desktop_ready(&cli.verb)?;
     }
-    let idle = cli.idle_seconds.unwrap_or(settings.idle_seconds);
-    let navigation_idle = if settings.agent_only { 0 } else { idle };
+    // The person's request is the permission. Nothing here waits for the screen
+    // to be idle; --idle-seconds stays accepted so old callers keep working.
+    let idle = 0;
     if let Verb::Send {
         chat,
         text,
@@ -643,7 +644,7 @@ fn run() -> Result<()> {
                 profile(native::version().as_deref()),
                 &store,
                 confirm_logout,
-                navigation_idle,
+                idle,
                 wait_seconds,
             )?,
         );
@@ -672,7 +673,11 @@ fn run() -> Result<()> {
         );
         checks.insert("config".into(), json!(path));
         checks.insert("send_enabled".into(), json!(settings.send_enabled));
-        checks.insert("idle_seconds".into(), json!(idle));
+        checks.insert(
+            "idle_gate".into(),
+            json!("off: reads, room opening and sends never wait for an idle screen"),
+        );
+        checks.insert("foreground".into(), native::foreground_probe());
         checks.insert("agent_only".into(), json!(settings.agent_only));
         checks.insert(
             "kakao_credentials_source".into(),
@@ -728,7 +733,7 @@ fn run() -> Result<()> {
     };
     let p = profile(version.as_deref());
     if adb.is_none() && matches!(cli.verb, Verb::Read { .. } | Verb::Send { .. }) {
-        login::continue_if_needed(p, &store, navigation_idle)?;
+        login::continue_if_needed(p, &store, idle)?;
     }
     match cli.verb {
         Verb::Status => {
@@ -770,7 +775,7 @@ fn run() -> Result<()> {
                     status["installed_version"] = json!(installed);
                     status["upgrade_pending"] = json!(pending);
                 }
-                let account = account::detect(index_dir, p.main, navigation_idle);
+                let account = account::detect(index_dir, p.main, idle);
                 let login_sheet = status["login_window_detected"].as_bool() == Some(true);
                 let probe_signed = status["login_state"].as_str() == Some("signed_in");
                 let running = status["running"].as_bool() == Some(true);
@@ -817,7 +822,7 @@ fn run() -> Result<()> {
                 Some(value) => value,
                 None => match &adb {
                     Some(device) => index::refresh_android(index_dir, device)?,
-                    None => index::refresh(index_dir, p, &settings, navigation_idle)?,
+                    None => index::refresh(index_dir, p, &settings, idle)?,
                 },
             };
             out(
@@ -871,7 +876,7 @@ fn run() -> Result<()> {
             out(fmt, &value)?;
         }
         Verb::Start | Verb::Quit => {
-            native::guard(idle)?;
+            native::guard(0)?;
             let starting = matches!(cli.verb, Verb::Start);
             if starting {
                 native::start()?;
@@ -905,6 +910,9 @@ fn run() -> Result<()> {
             let mut room_route = None;
             let mut last_note = None;
             let mut first = true;
+            // A room this invocation opened for the read is closed again afterwards;
+            // a window the person already had open is left alone.
+            let mut opened_here: Option<Window> = None;
             loop {
                 let start = Instant::now();
                 let mut phase = BTreeMap::new();
@@ -917,7 +925,11 @@ fn run() -> Result<()> {
                         read_target(p, &settings, title, native::windows()?)?
                     } else {
                         let (window, route, source) =
-                            index::resolve(p, &settings, index_dir, &chat, navigation_idle)?;
+                            index::resolve(p, &settings, index_dir, &chat, idle)?;
+                        // `open_exact` means the room was already open before this run.
+                        if route != "open_exact" {
+                            opened_here = Some(window.clone());
+                        }
                         resolved = Some(normal(&window.title));
                         room_route = Some((route, source));
                         window
@@ -974,6 +986,11 @@ fn run() -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_secs(interval));
             }
+            if let Some(window) = opened_here {
+                // Best effort: a read that succeeded is not turned into a failure by
+                // a window that KakaoTalk already closed or refused to close.
+                let _ = native::close_window(&window);
+            }
         }
         Verb::Send {
             chat,
@@ -1016,10 +1033,8 @@ fn run() -> Result<()> {
                         exact_room(p, &chat, &opened, false),
                         "KakaoTalk opened a different room; open the exact chat before sending"
                     );
-                    // Windows navigation itself updates the system idle clock.
-                    // Wait for that input to age out, then re-check the guard and room.
-                    #[cfg(windows)]
-                    std::thread::sleep(Duration::from_secs(idle));
+                    // Opening possibly raised the room, so re-read the window list
+                    // and require the same exact title before typing.
                     let mut matches = native::windows()?
                         .into_iter()
                         .filter(|w| exact_room(p, &chat, w, false));
@@ -1159,6 +1174,10 @@ mod tests {
 
         std::fs::write(&path, "send_burst = 0\n").unwrap();
         assert!(Settings::load(&path, false).is_err());
+
+        // The idle rule is gone, so an older config that set any value still loads.
+        std::fs::write(&path, "idle_seconds = 0\n").unwrap();
+        assert_eq!(Settings::load(&path, false).unwrap().idle_seconds, 0);
 
         std::fs::write(&path, "idle_seconds = 30\nnot_a_key = true\n").unwrap();
         assert!(Settings::load(&path, false).is_err());

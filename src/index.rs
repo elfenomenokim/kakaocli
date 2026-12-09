@@ -376,6 +376,13 @@ pub fn resolve(
         }
         return Ok((target, "open_exact", "exact"));
     }
+    // An exact name opens at once; the list scan below is for partial names.
+    #[cfg(windows)]
+    if let Some(main) = windows.iter().find(|w| p.main.contains(&w.title.as_str()))
+        && let Ok(opened) = native::open_via_search(main, p, &query)
+    {
+        return Ok((opened, "search", "exact"));
+    }
     let mut index = Index::read(dir)?;
     let cached = index
         .as_ref()

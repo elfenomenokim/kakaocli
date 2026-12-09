@@ -734,6 +734,30 @@ fn scan(win: &CFType, which: Pane, rooms: &mut Vec<Room>, views: &mut Vec<Pane>)
     }
 }
 
+/// Close one conversation window that this invocation opened.
+///
+/// `quit` terminates the app, which would close the person's own rooms too. This
+/// presses only the exact window's close button and leaves KakaoTalk running.
+pub fn close_window(w: &Window) -> Result<()> {
+    let ax = app_ax(w)?;
+    let win = matching_window(&ax, w).context("the conversation window is already gone")?;
+    let button =
+        ax_get(&win, "AXCloseButton").context("the conversation window exposes no close button")?;
+    ensure!(
+        unsafe { AXUIElementPerformAction(&*button, &CFString::from_str("AXPress")) } == 0,
+        "KakaoTalk did not accept the window close"
+    );
+    for _ in 0..25 {
+        if !windows().is_ok_and(|all| {
+            all.iter()
+                .any(|open| open.id == w.id && open.title == w.title)
+        }) {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(60));
+    }
+    anyhow::bail!("KakaoTalk did not close the conversation window it opened")
+}
 pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Result<Window> {
     ensure!(
         !target.name.is_empty()

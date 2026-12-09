@@ -32,8 +32,8 @@ mix). Nothing here needs the person except the steps listed as theirs.
      terminal restart after granting.
    - "no open room has that exact title": run `kakaocli index --refresh`, then use an
      exact name from `kakaocli chats`.
-   - "screen has been used within the last N seconds": wait; the idle guard is doing its
-     job. Do not set `agent_only` on a person's own desktop.
+   - A read refuses with "screen is locked" or a capture error: unlock the PC; nothing waits
+     for the screen to go idle, so a person who is using it is not a reason to refuse.
    - Sends refuse: `send_enabled` is false by default; set it in `config.toml` only after
      a `--dry-run` and a self-chat succeed.
    - OCR returns no rows: on Windows install the Korean OCR capability; elsewhere retry —
@@ -68,8 +68,13 @@ x64 with the pinned ONNX Runtime DLLs) and their SHA-256 manifests.
 
 - Never type into KakaoTalk without verifying the exact room and an empty, focused
   composer first; never treat `enter_dispatched` or `appeared` as delivery.
-- The idle guard (`idle_seconds`, unlocked screen) gates every input and every room
-  navigation on a shared desktop; `agent_only` only on a dedicated automation desktop.
+- There is no idle gate. A request from the person at the PC is the permission, and a read
+  of an already-open room never takes the pointer or the foreground. The person's past input
+  is never a reason to refuse or wait; only the desktop lock state gates input. `idle_seconds`
+  and `--idle-seconds` stay accepted so older configs and callers keep working, and they
+  change nothing.
+- Opening a room that is not open yet tries window messages first (no pointer, no activation),
+  then the older short foreground click, and restores the previous window and pointer.
 - Reads return only the visible conversation; no history files, no protocol, no servers.
 - A send requires `send_enabled = true`, the rate slot, and a verified paste/readback.
 - Keys live in the OS credential store or a `0600`/owner-ACL file; logs and `doctor`
@@ -84,7 +89,7 @@ A change is a real defect when it:
 
 - can type or send into a room other than the verified exact one;
 - skips the empty-composer check, the paste readback, the rate limit, or the
-  idle/unlocked guard before input;
+  unlocked-desktop check before input;
 - treats `enter_dispatched` or `appeared` as delivery confirmation;
 - exposes a credential, a private path, a device name or a chat room name in code,
   logs, output or docs;

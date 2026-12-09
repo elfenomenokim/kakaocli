@@ -49,7 +49,7 @@ anyone sharing a password.
 
 - **Read only the visible conversation** of the one KakaoTalk window it was asked about.
 - **Refuse to send** until you set `send_enabled = true` in your config. `--dry-run` shows what would be sent without touching the app or the clipboard.
-- **Verify before it types.** Desktop: the exact room window must be the one named and the message field must be empty (it will not overwrite an unsent draft); the text is read back from the field before Enter. Android: the room must be an exact title row in Kakao's own share picker. All platforms: a cross-invocation rate limit, and on desktop an idle and unlocked-screen guard so it never types while you are using the machine.
+- **Verify before it types.** Desktop: the exact room window must be the one named and the message field must be empty (it will not overwrite an unsent draft); the text is read back from the field before Enter. Android: the room must be an exact title row in Kakao's own share picker. All platforms: a cross-invocation rate limit, and on desktop an unlocked-screen check.
 - **Never claim delivery it did not see.** After Return a desktop send reads the room back with local OCR and sets `delivery_verified: true` only when the newest own bubble is the exact sent text (seen within 2.5 s); otherwise it reports `false` with a `delivery_note` reason. An Android send reports `appeared` after reading the room back. Read the room afterwards if it matters.
 - **Keep secrets out of output.** Optional keys live in the OS credential store (or an owner-only file); `keys list` and `doctor` print where a key comes from, never the key.
 - **Stay local by default.** Optional cloud helpers (Gemini, Jev) are off until you add a key. Gemini transcription, if you enable it, uploads a cropped image of the conversation to Google; tie-break helpers receive only anonymous match features, never room names or message text.
@@ -58,12 +58,12 @@ Details: [Privacy](#privacy), [Limits](#limits), [SECURITY.md](SECURITY.md).
 
 ## Install
 
-Pick one. Releases are on the [v0.1.1 page](../../releases/tag/v0.1.1); checksums for every file are in `SHA256SUMS.txt` there.
+Pick one. Releases are on the [v0.1.3 page](../../releases/tag/v0.1.3); checksums for every file are in `SHA256SUMS.txt` there.
 
 | You use | Install |
 |---|---|
-| **macOS** (Apple silicon or Intel, one universal binary) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.1/kakaocli-0.1.1-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
-| **Windows x64** | Download [kakaocli-0.1.1-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.1/kakaocli-0.1.1-windows-x64.zip) and unzip to `%LOCALAPPDATA%\kakaocli\`. It carries the official Microsoft ONNX Runtime DLLs for local OCR. |
+| **macOS** (Apple silicon or Intel, one universal binary) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.3/kakaocli-0.1.3-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
+| **Windows x64** | Download [kakaocli-0.1.3-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.3/kakaocli-0.1.3-windows-x64.zip) and unzip to `%LOCALAPPDATA%\kakaocli\`. It carries the official Microsoft ONNX Runtime DLLs for local OCR. |
 | **Any OS with Rust** (Android path on Linux) | `cargo install kakaocli` (Rust 1.89+). On Windows prefer the zip: it bundles the DLLs RapidOCR needs. |
 | **From source** | `cargo build --release --locked`. Windows also needs the MSVC C++ build tools and `onnxruntime.dll` + `onnxruntime_providers_shared.dll` from the [Microsoft.ML.OnnxRuntime 1.26.0 NuGet package](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.26.0) (package SHA-256 `50cc3772668f04b8373ad65a36793f94699bc4e818f6e691fc68f1578c38ce42`) beside the exe; include the package license if you redistribute them. |
 
@@ -164,7 +164,7 @@ What each platform checks before it sends:
 | Message field empty | ✓ | ✓ | n/a (picker route) |
 | Text verified before Enter | field value read back | paste read back, clipboard restored | n/a |
 | Clipboard | not used (types keys) | pasted then restored; a non-text clipboard is never overwritten (text is typed instead) | not used |
-| Idle + unlocked-screen guard | ✓ | ✓ | refuses a secure-locked phone |
+| Unlocked-screen check (no idle wait) | ✓ | ✓ | refuses a secure-locked phone |
 | Rate limit (`send_interval_seconds`, `send_burst`) | ✓ | ✓ | ✓ |
 | Delivery confirmed | room read-back (`delivery_verified`) | room read-back (`delivery_verified`) | `appeared` read-back |
 
@@ -231,13 +231,13 @@ All off until you add a key; the CLI works end to end without any of them.
 
 ## Reference
 
-Global flags: `--android`, `--serial`, `--config`, `--no-rapidocr`, `--no-gemini`, `--idle-seconds`, `--format text|json|jsonl` (`--json` is a shortcut).
+Global flags: `--android`, `--serial`, `--config`, `--no-rapidocr`, `--no-gemini`, `--format text|json|jsonl` (`--json` is a shortcut). `--idle-seconds` is still accepted for older callers and changes nothing.
 
 Config: `~/.config/kakaocli/config.toml` on macOS/Linux, `%LOCALAPPDATA%\kakaocli\config.toml` on Windows (`--config` overrides). Unknown keys are rejected.
 
 ```toml
 send_enabled = false        # sends stay off until you opt in
-idle_seconds = 120          # never type while a person used the PC this recently
+idle_seconds = 120          # accepted for compatibility; nothing waits on it
 agent_only = false          # true only on a dedicated automation desktop
 rapidocr_enabled = true
 native_ocr_timeout_ms = 2000

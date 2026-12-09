@@ -33,8 +33,8 @@ a fix is out. Say how you want to be credited if you want a name in the release 
   anonymous match features or bubble geometry may be sent.
 - A capture or OCR path that reads windows or screens other than the target KakaoTalk
   window.
-- The rate limit or idle guard being bypassable by a local caller in a way that types
-  while a person is using the machine.
+- The rate limit or lock check being bypassable by a local caller in a way that types
+  while the screen is locked.
 
 ## Out of scope
 

@@ -48,7 +48,7 @@ AI 에이전트가 내 대화를 읽을 수 있습니다. 비밀번호를 누구
 
 - **보이는 대화만 읽습니다.** 지정한 카카오톡 창 하나의 보이는 대화뿐입니다.
 - **설정에서 `send_enabled = true`로 켜기 전에는 보내지 않습니다.** `--dry-run`은 앱과 클립보드를 건드리지 않고 보낼 내용만 보여 줍니다.
-- **입력하기 전에 확인합니다.** PC: 이름을 지정한 정확한 방 창이어야 하고 입력창이 비어 있어야 하며(보내지 않은 글을 덮어쓰지 않습니다), Enter 전에 입력창의 글자를 다시 읽어 확인합니다. 안드로이드: 카카오 자체 공유 선택기에서 제목이 정확히 같은 행이어야 합니다. 모든 플랫폼에서 실행 사이에도 이어지는 속도 제한이 걸리고, PC에서는 사람이 쓰는 중이거나 화면이 잠겨 있으면 입력하지 않는 유휴·잠금 확인이 걸립니다.
+- **입력하기 전에 확인합니다.** PC: 이름을 지정한 정확한 방 창이어야 하고 입력창이 비어 있어야 하며(보내지 않은 글을 덮어쓰지 않습니다), Enter 전에 입력창의 글자를 다시 읽어 확인합니다. 안드로이드: 카카오 자체 공유 선택기에서 제목이 정확히 같은 행이어야 합니다. 모든 플랫폼에서 실행 사이에도 이어지는 속도 제한이 걸리고, PC에서는 화면이 잠겨 있으면 입력하지 않습니다.
 - **보지 못한 전달은 전달됐다고 하지 않습니다.** PC 보내기는 Enter 뒤 로컬 OCR로 방을 다시 읽고, 가장 최근의 내 말풍선이 보낸 글자와 정확히 같을 때만(2.5초 안에 확인) `delivery_verified: true`를 보고합니다. 아니면 `false`와 이유(`delivery_note`)를 보고합니다. 안드로이드 보내기는 방을 다시 읽은 뒤 `appeared`를 보고합니다. 중요하면 보낸 뒤 방을 직접 읽어 확인하세요.
 - **비밀은 출력에 남기지 않습니다.** 선택 기능 키는 OS 자격 증명 저장소(또는 소유자 전용 파일)에 있고, `keys list`와 `doctor`는 키가 어디서 왔는지만 출력하지 키 값은 출력하지 않습니다.
 - **기본은 로컬입니다.** 클라우드 보조 기능(Gemini, Jev)은 키를 넣기 전까지 꺼져 있습니다. Gemini 전사를 켜면 잘라낸 대화 이미지가 Google로 전송되고, 판별 보조 기능에는 익명의 매치 특징만 가며 방 이름이나 메시지 본문은 가지 않습니다.
@@ -57,12 +57,12 @@ AI 에이전트가 내 대화를 읽을 수 있습니다. 비밀번호를 누구
 
 ## 설치
 
-하나만 고르세요. 릴리스는 [v0.1.1 페이지](../../releases/tag/v0.1.1)에 있고, 모든 파일의 체크섬은 거기 `SHA256SUMS.txt`에 있습니다.
+하나만 고르세요. 릴리스는 [v0.1.3 페이지](../../releases/tag/v0.1.3)에 있고, 모든 파일의 체크섬은 거기 `SHA256SUMS.txt`에 있습니다.
 
 | 쓰는 환경 | 설치 |
 |---|---|
-| **macOS** (Apple silicon·Intel 공용 universal 바이너리 하나) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.1/kakaocli-0.1.1-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
-| **Windows x64** | [kakaocli-0.1.1-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.1/kakaocli-0.1.1-windows-x64.zip)을 받아 `%LOCALAPPDATA%\kakaocli\`에 풉니다. 로컬 OCR용 공식 Microsoft ONNX Runtime DLL이 들어 있습니다. |
+| **macOS** (Apple silicon·Intel 공용 universal 바이너리 하나) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.3/kakaocli-0.1.3-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
+| **Windows x64** | [kakaocli-0.1.3-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.3/kakaocli-0.1.3-windows-x64.zip)을 받아 `%LOCALAPPDATA%\kakaocli\`에 풉니다. 로컬 OCR용 공식 Microsoft ONNX Runtime DLL이 들어 있습니다. |
 | **Rust가 있는 모든 OS** (Linux에서는 안드로이드 경로) | `cargo install kakaocli` (Rust 1.89+). Windows는 RapidOCR에 필요한 DLL이 들어 있는 zip을 권장합니다. |
 | **소스에서 빌드** | `cargo build --release --locked`. Windows는 MSVC C++ 빌드 도구와, exe 옆에 둘 [Microsoft.ML.OnnxRuntime 1.26.0 NuGet 패키지](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.26.0)의 `onnxruntime.dll`, `onnxruntime_providers_shared.dll`도 필요합니다(패키지 SHA-256 `50cc3772668f04b8373ad65a36793f94699bc4e818f6e691fc68f1578c38ce42`). 재배포할 때는 패키지 라이선스를 함께 넣으세요. |
 
@@ -163,7 +163,7 @@ kakaocli send --chat "Example chat" --text "Hello" --dry-run
 | 입력창이 비어 있음 | ✓ | ✓ | 해당 없음(선택기 경로) |
 | Enter 전 글자 확인 | 입력창 값을 다시 읽음 | 붙여넣은 글자를 다시 읽고 클립보드 복원 | 해당 없음 |
 | 클립보드 | 쓰지 않음(키 입력) | 붙여넣기 후 복원. 글자가 아닌 클립보드는 덮어쓰지 않고 글자를 직접 입력 | 쓰지 않음 |
-| 유휴·화면 잠금 확인 | ✓ | ✓ | 보안 잠금이 걸린 폰은 거부 |
+| 화면 잠금 확인(유휴 대기 없음) | ✓ | ✓ | 보안 잠금이 걸린 폰은 거부 |
 | 속도 제한(`send_interval_seconds`, `send_burst`) | ✓ | ✓ | ✓ |
 | 전달 확인 | 방 다시 읽기(`delivery_verified`) | 방 다시 읽기(`delivery_verified`) | `appeared` 다시 읽기 |
 
@@ -230,13 +230,13 @@ kakaocli send --chat "Example chat" --text "Hello" --dry-run
 
 ## 레퍼런스
 
-전역 플래그: `--android`, `--serial`, `--config`, `--no-rapidocr`, `--no-gemini`, `--idle-seconds`, `--format text|json|jsonl`(`--json`은 줄임).
+전역 플래그: `--android`, `--serial`, `--config`, `--no-rapidocr`, `--no-gemini`, `--format text|json|jsonl`(`--json`은 줄임). `--idle-seconds`는 예전 호출을 위해 계속 받지만 아무것도 기다리지 않습니다.
 
 설정: macOS/Linux는 `~/.config/kakaocli/config.toml`, Windows는 `%LOCALAPPDATA%\kakaocli\config.toml`입니다(`--config`로 변경). 모르는 키가 있으면 거부합니다.
 
 ```toml
 send_enabled = false        # 직접 켜기 전까지 보내기는 꺼져 있습니다
-idle_seconds = 120          # 사람이 이 시간 안에 PC를 썼으면 입력하지 않습니다
+idle_seconds = 120          # 호환용으로 계속 읽지만 아무것도 기다리지 않습니다
 agent_only = false          # 전용 자동화 데스크톱에서만 true
 rapidocr_enabled = true
 native_ocr_timeout_ms = 2000

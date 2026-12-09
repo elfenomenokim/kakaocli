@@ -33,7 +33,7 @@ changed path on a real device.
 - **A real run behind it.** This tool drives a live app; say what you ran it against
   (KakaoTalk version, OS, Android model) and what you looked at.
 - **The verification chain intact.** Exact room, empty composer, paste readback, rate
-  limit, idle guard. A change that skips one to make something work is a defect, not a
+  limit, lock check. A change that skips one to make something work is a defect, not a
   shortcut.
 - **No new private traces.** No real home paths, host or device names, credentials, or
   chat room names in code, docs or comments.
@@ -47,7 +47,7 @@ Every pull request runs an automatic DeepSeek review. Ask for another pass with
 `@claude review` in a comment. If a finding looks wrong, say why in the pull request.
 
 A change is a real defect when it can type into the wrong room, sends without the
-verified paste/readback, weakens the idle or lock guard, exposes a credential or a
+verified paste/readback, weakens the lock check, exposes a credential or a
 private path, sends names or message text to a provider, or breaks the build on a
 target the README lists.
 

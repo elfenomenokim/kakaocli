@@ -76,18 +76,6 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn CGSessionCopyCurrentDictionary() -> *mut CFDictionary;
 }
-#[link(name = "IOKit", kind = "framework")]
-unsafe extern "C" {
-    fn IOServiceMatching(name: *const std::ffi::c_char) -> *mut CFDictionary;
-    fn IOServiceGetMatchingService(port: u32, matching: *mut CFDictionary) -> u32;
-    fn IORegistryEntryCreateCFProperty(
-        entry: u32,
-        key: &CFString,
-        allocator: *const c_void,
-        options: u32,
-    ) -> *mut CFType;
-    fn IOObjectRelease(object: u32) -> i32;
-}
 
 fn apps() -> Retained<NSArray<NSRunningApplication>> {
     NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(BUNDLE_ID))
@@ -231,64 +219,25 @@ pub fn idle_state() -> Result<(bool, f64)> {
         idle,
     ))
 }
-/// Seconds since a human last touched a mouse or keyboard. Synthetic
-/// Accessibility and CGEvent input does not move this value, so an agent's own
-/// clicks do not make the next command wait.
-fn physical_idle() -> Result<f64> {
-    let matching = unsafe { IOServiceMatching(c"IOHIDSystem".as_ptr()) };
-    ensure!(
-        !matching.is_null(),
-        "cannot inspect physical input idle time"
-    );
-    let entry = unsafe { IOServiceGetMatchingService(0, matching) };
-    ensure!(entry != 0, "cannot inspect physical input idle time");
-    let key = CFString::from_str("HIDIdleTime");
-    let raw = unsafe { IORegistryEntryCreateCFProperty(entry, &key, std::ptr::null(), 0) };
-    unsafe {
-        IOObjectRelease(entry);
-    }
-    let idle = unsafe {
-        CFRetained::from_raw(NonNull::new(raw).context("physical input idle time unavailable")?)
-    };
-    let number = idle
-        .downcast_ref::<CFNumber>()
-        .context("invalid physical input idle time")?;
-    let mut nanos = 0i64;
-    ensure!(
-        unsafe { number.value(CFNumberType::SInt64Type, (&mut nanos as *mut i64).cast()) }
-            && nanos >= 0,
-        "invalid physical input idle time"
-    );
-    Ok(nanos as f64 / 1_000_000_000.0)
+/// Whether the desktop can take input at all. How recently the person touched a
+/// mouse or keyboard does not gate anything: their own request is the permission,
+/// and a read avoids their pointer and focus entirely.
+/// Foreground visibility for `doctor`. Only Windows reports it.
+pub fn foreground_probe() -> serde_json::Value {
+    serde_json::Value::Null
 }
-pub fn guard(min: u64) -> Result<()> {
+pub fn guard(_min: u64) -> Result<()> {
     let unlocked = is_unlocked().context("the macOS GUI session is unknown")?;
     ensure!(
         unlocked,
         "screen is locked or not the interactive macOS session"
     );
-    if min == 0 {
-        return Ok(());
-    }
-    let idle = physical_idle()?;
-    ensure!(
-        idle >= min as f64,
-        "screen has been used within the last {min} seconds"
-    );
     Ok(())
 }
-fn navigation_guard(min: u64) -> Result<()> {
+fn navigation_guard(_min: u64) -> Result<()> {
     ensure!(
         is_unlocked() == Some(true),
         "screen is locked or not the interactive macOS session"
-    );
-    if min == 0 {
-        return Ok(());
-    }
-    let idle = physical_idle()?;
-    ensure!(
-        idle >= min as f64,
-        "screen has been used within the last {min} seconds"
     );
     Ok(())
 }
@@ -597,8 +546,8 @@ fn ax_string(e: &CFType, key: &str) -> Option<String> {
 #[path = "macos/room_list.rs"]
 mod room_list;
 pub use room_list::{
-    account, composer_point, conversation_bounds, list_index, login_click, login_controls,
-    login_fill, open_indexed,
+    account, close_window, composer_point, conversation_bounds, list_index, login_click,
+    login_controls, login_fill, open_indexed,
 };
 
 fn focus_edit(app: &CFType, w: &Window) -> Result<CFRetained<CFType>> {

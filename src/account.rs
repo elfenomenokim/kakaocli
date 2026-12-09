@@ -1,7 +1,7 @@
 //! Which KakaoTalk account is signed in on this PC.
 //!
 //! The account is read from the app, never from a chat history: macOS reads the
-//! 더보기 pane's profile block over Accessibility while the desktop is idle;
+//! 더보기 pane's profile block over Accessibility, returning to the pane it opened from;
 //! Windows reads the account list the app stores beside its own user folders.
 //! The last successful read is cached per config directory (one per device when
 //! the CLI is installed on that device) so `status` answers when the app is

@@ -118,8 +118,8 @@ fn print_detection(d: &Detection, settings: &Settings) {
         source(d.key_sources[2].1)
     );
     println!(
-        "current: send_enabled={} agent_only={} idle_seconds={}",
-        settings.send_enabled, settings.agent_only, settings.idle_seconds
+        "current: send_enabled={} agent_only={}",
+        settings.send_enabled, settings.agent_only
     );
 }
 
@@ -136,7 +136,7 @@ fn config_text(
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!("send_enabled = {send}\n"));
-    out.push_str(&format!("idle_seconds = {}\n", settings.idle_seconds));
+    // An existing idle_seconds key still loads; it is no longer written or used.
     out.push_str(&format!("agent_only = {agent_only}\n"));
     out.push_str(&format!(
         "native_ocr_timeout_ms = {}\n",
@@ -275,16 +275,12 @@ pub fn run(
             send = ask_yes("Enable sending messages?", settings.send_enabled)?;
             if send {
                 agent_only = ask_yes(
-                    "Is this a dedicated automation desktop (skip the idle wait)?",
+                    "Is this a dedicated automation desktop (no other person uses it)?",
                     settings.agent_only,
                 )?;
             }
         }
-        println!(
-            "sending: {}; idle guard: {}",
-            if send { "enabled" } else { "disabled" },
-            if agent_only { "off (dedicated desktop)" } else { "on" }
-        );
+        println!("sending: {}", if send { "enabled" } else { "disabled" });
     }
     let mut android_serial = None;
     if use_android && !d.serials.is_empty() {
@@ -320,7 +316,7 @@ pub fn run(
                 crate::profile(native::version().as_deref()),
                 store,
                 false,
-                settings.idle_seconds,
+                0,
                 45,
             ) {
                 Ok(result) => println!("sign-in: {}", result["login_state"].as_str().unwrap_or("unknown")),
