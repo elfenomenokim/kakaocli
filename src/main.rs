@@ -105,7 +105,11 @@ enum Verb {
         #[command(subcommand)]
         action: keys::Action,
     },
-    Status,
+    Status {
+        /// Read the Android account from the phone screen (moves the screen).
+        #[arg(long)]
+        refresh_account: bool,
+    },
     /// Inspect or confirm KakaoTalk desktop sign-in without entering credentials.
     Login {
         /// Accept a verified prompt that signs out another computer.
@@ -662,7 +666,7 @@ fn run() -> Result<()> {
         );
         let desktop_login = login::status(profile(native::version().as_deref()));
         let android_login =
-            match android::Device::open(cli.serial.as_deref()).and_then(|device| device.status(&dir)) {
+            match android::Device::open(cli.serial.as_deref()).and_then(|device| device.status(&dir, false)) {
                 Ok(status) if status["running"] == true => "unconfirmed",
                 Ok(_) => "not_running",
                 Err(_) => "unavailable",
@@ -736,9 +740,9 @@ fn run() -> Result<()> {
         login::continue_if_needed(p, &store, idle)?;
     }
     match cli.verb {
-        Verb::Status => {
+        Verb::Status { refresh_account } => {
             let status = if let Some(d) = &adb {
-                d.status(&dir)?
+                d.status(&dir, refresh_account)?
             } else {
                 let windows = native::windows();
                 let locked = native::idle_state().ok().map(|(unlocked, _)| !unlocked);

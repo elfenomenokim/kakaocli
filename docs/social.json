@@ -1,0 +1,16 @@
+{
+  "name": "kakaocli",
+  "sentence": "Read and send KakaoTalk messages from your terminal, in the app you already use.",
+  "tag": "RUST · UNOFFICIAL",
+  "terminal": [
+    "$ kakaocli --android send --self …",
+    "text: Hello from kakaocli!",
+    "route: kakao-picker",
+    "appeared: true"
+  ],
+  "flow": [
+    "Resolve the exact room",
+    "Check room, draft and rate limit",
+    "Send, then read the room back"
+  ]
+}

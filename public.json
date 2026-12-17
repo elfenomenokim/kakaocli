@@ -71,6 +71,8 @@
     "docs/demo/capture/5-send.txt",
     "docs/diagrams/render.sh",
     "src/android_fixtures/tablet_chats.xml",
-    "src/android_fixtures/tablet_friends.xml"
+    "src/android_fixtures/tablet_friends.xml",
+    "docs/social.json",
+    "docs/social.png"
   ]
 }

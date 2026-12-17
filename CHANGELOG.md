@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 `MAJOR.MINOR.PATCH`.
 
+## [Unreleased]
+
+### Added
+
+- `status --refresh-account` (Android) reads the account name, email and phone from KakaoTalk's
+  own profile screen. It moves the phone's screen, so it runs only when you ask for it.
+
+### Changed
+
+- Android `status` no longer touches the phone's screen. It reads the KakaoTalk account from
+  Android's account list and falls back to the last saved read. `account.source` says
+  `android_account_manager` or `cache`, and a cached account alone no longer reports `signed_in: true`.
+
 ## [0.1.3] - 2026-12-09
 
 ### Changed

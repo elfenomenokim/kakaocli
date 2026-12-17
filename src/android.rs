@@ -113,12 +113,23 @@ impl Device {
             .find_map(|l| l.trim().strip_prefix("versionName="))
             .map(str::to_string)
     }
-    pub fn status(&self, cache_dir: &Path) -> Result<serde_json::Value> {
+    pub fn status(&self, cache_dir: &Path, refresh_account: bool) -> Result<serde_json::Value> {
         let proc = self.exec(&["pidof", PACKAGE])?;
         let running = !proc.trim().is_empty();
         let mut status = serde_json::json!({"running": running, "screen_locked": null,
             "signed_in": null, "account": null});
-        let account = if running {
+        let live_account = self.exec(&["dumpsys", "account"]).ok().and_then(|dump| {
+            let mut names = dump.lines().filter_map(|line| {
+                let account = line.trim().strip_prefix("Account {name=")?;
+                let (name, kind) = account.split_once(", type=")?;
+                (kind.trim_end_matches('}') == "com.kakao.sdk.kakaotalk.sso.account")
+                    .then_some(name)
+            });
+            let name = names.next()?;
+            if names.next().is_some() { return None; }
+            Some(serde_json::json!({"email": name, "source": "android_account_manager", "read_at": now_seconds()}))
+        });
+        let account = if refresh_account && running {
             match self.account() {
                 Some((name, email, phone)) => {
                     let value = serde_json::json!({
@@ -131,13 +142,15 @@ impl Device {
                     remember_account(cache_dir, self.serial(), &value);
                     Some(value)
                 }
-                None => cached_account(cache_dir, self.serial()),
+                None => live_account.clone().or_else(|| cached_account(cache_dir, self.serial())),
             }
         } else {
-            cached_account(cache_dir, self.serial())
+            live_account.or_else(|| cached_account(cache_dir, self.serial()))
         };
         if let Some(account) = account {
-            status["signed_in"] = serde_json::json!(true);
+            if account["source"] != "cache" {
+                status["signed_in"] = serde_json::json!(true);
+            }
             status["account"] = account;
         }
         Ok(status)
@@ -900,6 +913,7 @@ fn cached_account(dir: &Path, serial: &str) -> Option<serde_json::Value> {
         return None;
     }
     value["cached"] = serde_json::json!(true);
+    value["source"] = serde_json::json!("cache");
     Some(value)
 }
 

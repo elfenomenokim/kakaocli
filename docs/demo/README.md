@@ -9,6 +9,8 @@
 
 ## Why not VHS tapes
 
+VHS v2 (installed 2026-12-09) no longer uses ttyd or a browser, so `vhs-safe` can
+record this demo again; the note below describes v0.12.1.
 The fleet standard records demos with `vhs-safe`, but vhs 0.12.1 cannot run on the
 build Mac (2026-12-05): Homebrew ttyd reports `ttyd version 1.7.7-unknown`, which
 vhs's version parser rejects (`ttyd version (<nil>) is out of date, VHS requires

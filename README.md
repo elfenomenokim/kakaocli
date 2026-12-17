@@ -10,7 +10,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/kakaocli)](https://crates.io/crates/kakaocli) [![license](https://img.shields.io/github/license/elfenomenokim/kakaocli)](LICENSE)
 
-[What you get](#what-you-get) · [Safety](#safety-what-it-does-and-does-not-touch) · [Install](#install) · [Quick start](#quick-start) · [Commands](#commands) · [Where it works](#where-it-works) · [FAQ](#faq)
+[What you get](#what-you-get) · [Why](#why) · [Safety](#safety-what-it-does-and-does-not-touch) · [Install](#install) · [Quick start](#quick-start) · [Commands](#commands) · [Where it works](#where-it-works) · [FAQ](#faq)
 
 </div>
 
@@ -40,6 +40,18 @@ anyone sharing a password.
 - **Find rooms the way you think of them.** Exact name, prefix, substring or Korean initial consonants (`ㅎㄱㄷ`), from a local name index. Ambiguous? It stops and lists candidates; it never guesses a recipient.
 - **Works on the device you have.** Android phone/tablet over adb, a Mac, or a Windows PC — each independent, no account, API key or cloud service required.
 - **Tells you when it is unsure.** Times and senders come back `null` rather than invented; `doctor` says exactly which permission or engine is missing.
+
+## Why
+
+KakaoTalk shows your messages in its app and gives a script no way in. The official API is for services, not for your own chats, and protocol clients sign in to your account in the app's place. kakaocli takes the remaining route: it works with the window you already have open.
+
+| | kakaocli | [Kakao Talk Message API](https://developers.kakao.com/docs/latest/ko/kakaotalk-message/common) | LOCO protocol libraries such as [node-kakao](https://github.com/storycraft/node-kakao) |
+|---|---|---|---|
+| Made for | your own chats, from a script or an agent | a service whose users message each other | clients that replace the app |
+| Reads your chats | what the window shows | no, it sends | yes |
+| Sends to | the exact room you name | yourself, or friends who use the same service, with Kakao's permission | any room |
+| Sign-in | the app you are signed in to | Kakao Login in your registered app | your account, outside the official app |
+| Cost of the approach | needs an unlocked screen or a connected phone, and OCR can misread | app registration and review | speaks an unofficial protocol |
 
 ## Safety: what it does and does not touch
 
@@ -136,6 +148,7 @@ If the app is signed out, `kakaocli login` can fill the app's own login window f
 | `friends` / `open-chats` | List visible friends / joined Open Chat rooms | | | ✓ |
 | `index [--refresh]` | Cache room and friend names locally so `--chat` resolves fast and fuzzy | ✓ | ✓ | ✓ |
 | `status` | Running, signed in, screen locked, account, app version | ✓ | ✓ | ✓ |
+| `status --refresh-account` | Read the account from the profile screen (moves the phone's screen) | | | ✓ |
 | `login` | Inspect or complete desktop sign-in (`--wait-seconds`, `--confirm-logout`) | ✓ | ✓ | |
 | `start` / `quit` | Open or close the desktop app | ✓ | ✓ | |
 | `doctor` | Permissions, OCR engines, adb devices, which optional providers are present | ✓ | ✓ | ✓ |
@@ -262,7 +275,7 @@ Environment: `KAKAOTALK_ID` / `KAKAOTALK_PASSWORD` (login), `GEMINI_API_KEY`, `G
 
 ## Privacy
 
-Message text and screenshots are not saved. Incremental reads store a SHA-256 of the last recognized line per hashed chat key; the send-rate file holds one timestamp; the room index stores room and friend names in your config directory. On a desktop, `status` also caches the signed-in account's name, email and phone (read from the app's window on macOS, from the app's small account list on Windows — not chat data) in `account.json` next to the config for up to seven days. Android `status` caches each device's last profile read beside the config, keyed by a hash of its adb serial, for up to seven days. To run fully offline: cache the RapidOCR models once (or `--no-rapidocr`), set `KAKAOCLI_GEMINI_OCR=off`, and configure no cloud decision key.
+Message text and screenshots are not saved. Incremental reads store a SHA-256 of the last recognized line per hashed chat key; the send-rate file holds one timestamp; the room index stores room and friend names in your config directory. On a desktop, `status` also caches the signed-in account's name, email and phone (read from the app's window on macOS, from the app's small account list on Windows — not chat data) in `account.json` next to the config for up to seven days. Android `status` reads the KakaoTalk account from Android's account list without saving it; `--refresh-account` caches each device's last profile read beside the config, keyed by a hash of its adb serial, for up to seven days. To run fully offline: cache the RapidOCR models once (or `--no-rapidocr`), set `KAKAOCLI_GEMINI_OCR=off`, and configure no cloud decision key.
 
 ## Contributing
 
