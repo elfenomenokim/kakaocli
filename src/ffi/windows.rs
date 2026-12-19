@@ -350,6 +350,9 @@ fn unlocked() -> bool {
     {
         return false;
     }
+    if session_locked(session) == Some(true) {
+        return false;
+    }
     let Ok(desktop) =
         (unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) })
     else {
@@ -2264,6 +2267,66 @@ pub fn sign_in_form_present() -> bool {
         let _ = EnumWindows(Some(top), LPARAM(&mut state as *mut (Vec<u32>, bool) as isize));
     }
     state.1
+}
+/// The Windows session KakaoTalk runs in (the active console session when it is not
+/// running) and whether this process runs in it too. Windows belong to their session: from
+/// another one, such as an SSH service shell in session 0, no KakaoTalk window, the sign-in
+/// form included, is visible, so the sign-in state cannot be read from there.
+pub fn app_session() -> Option<(u32, bool)> {
+    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    let mut app = 0;
+    let found = app_pids()
+        .ok()
+        .and_then(|pids| pids.first().copied())
+        .is_some_and(|pid| unsafe { ProcessIdToSessionId(pid, &mut app) }.is_ok());
+    if !found {
+        app = unsafe { WTSGetActiveConsoleSessionId() };
+        if app == u32::MAX {
+            return None;
+        }
+    }
+    let mut own = 0;
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut own) }.ok()?;
+    Some((app, app == own))
+}
+/// Whether a Windows session shows its lock screen, from the session manager. Since Windows 8
+/// the lock screen runs on the Default desktop, so the input desktop's name reads a locked
+/// PC as unlocked.
+pub fn session_locked(session: u32) -> Option<bool> {
+    use windows::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
+        WTSSessionInfoEx,
+    };
+    let mut buffer = PWSTR::null();
+    let mut size = 0u32;
+    unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut size,
+        )
+    }
+    .ok()?;
+    let flags = if size as usize >= size_of::<WTSINFOEXW>() {
+        // SAFETY: the call returned a WTSINFOEXW of `size` bytes; level 1 is the only level.
+        let info = unsafe { &*(buffer.0 as *const WTSINFOEXW) };
+        if info.Level == 1 {
+            unsafe { info.Data.WTSInfoExLevel1.SessionFlags }
+        } else {
+            -1
+        }
+    } else {
+        -1
+    };
+    unsafe { WTSFreeMemory(buffer.0 as *mut c_void) };
+    // WTS_SESSIONSTATE_LOCK is 0 and WTS_SESSIONSTATE_UNLOCK is 1 (Windows 8 and later).
+    match flags {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
 }
 pub fn login_required() -> bool {
     unsafe extern "system" fn visit(child: HWND, ptr: LPARAM) -> BOOL {

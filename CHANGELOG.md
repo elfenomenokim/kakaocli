@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-19
+
+### Fixed
+
+- Windows `status` on a locked PC: `screen_locked` comes from the session manager, because the
+  Windows 10/11 lock screen runs on the normal desktop and the desktop name read it as unlocked.
+- Windows `status` run outside KakaoTalk's own session (an SSH shell runs in session 0, where no
+  KakaoTalk window can be seen) reports `login_state: "unknown"`, `signed_in: null` and
+  `login_unknown_reason`, instead of guessing "signed in" from the stored account. Run in the
+  person's session, even behind the lock screen, it still finds the sign-in form.
+
 ## [0.1.7] - 2026-12-19
 
 ### Changed

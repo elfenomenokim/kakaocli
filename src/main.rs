@@ -769,7 +769,9 @@ fn run() -> Result<()> {
                 d.status(&dir, refresh_account)?
             } else {
                 let windows = native::windows();
-                let locked = native::idle_state().ok().map(|(unlocked, _)| !unlocked);
+                let (session_locked, out_of_sight) = app_session_view();
+                let locked = session_locked
+                    .or_else(|| native::idle_state().ok().map(|(unlocked, _)| !unlocked));
                 let running = native::running() || windows.as_ref().is_ok_and(|v| !v.is_empty());
                 let win = windows.as_ref().ok();
                 let rooms = win.map(|v| v.iter().filter(|w| is_room(p, &w.title)).count());
@@ -787,12 +789,23 @@ fn run() -> Result<()> {
                         | "other_device_confirmation_required"
                         | "device_verification_required"
                 );
-                json!({"running": running, "screen_locked": locked,
-                    "login_window_detected": login_ui || login_title || native::login_required() || hidden_sign_in_form(),
-                    "login_state": login_state,
+                // From another Windows session no KakaoTalk window can be seen, so the
+                // sign-in state is unknown there, not guessed from the stored account.
+                let blind = running && out_of_sight;
+                let mut fields = json!({"running": running, "screen_locked": locked,
+                    "login_window_detected": if blind { Value::Null } else {
+                        json!(login_ui || login_title || native::login_required() || hidden_sign_in_form())
+                    },
+                    "login_state": if blind { "unknown" } else { login_state },
                     "window_count": win.map(Vec::len), "open_room_count": rooms,
                     "window_error": windows.err().map(|e| e.to_string()), "send_layout_known": true,
-                    "send_ready": true})
+                    "send_ready": true});
+                if blind {
+                    fields["login_unknown_reason"] = json!(
+                        "KakaoTalk runs in another Windows session; run status in that session"
+                    );
+                }
+                fields
             };
             let mut status = status;
             status["platform"] = json!(platform);
@@ -812,7 +825,9 @@ fn run() -> Result<()> {
                 // is signed out even though the last account is still on disk. With
                 // no probe answer, a running app with a stored account and no login
                 // form is signed in (Windows can be tray-only with no window).
-                status["signed_in"] = if login_sheet {
+                status["signed_in"] = if status["login_state"] == "unknown" {
+                    Value::Null
+                } else if login_sheet {
                     json!(false)
                 } else if probe_signed
                     || account["source"] == "more_pane"
@@ -1133,6 +1148,16 @@ impl Drop for CloseOnDrop {
             let _ = native::close_window(&window);
         }
     }
+}
+
+/// Windows: the lock state of KakaoTalk's session, and whether that session is not this
+/// process's own (its windows cannot be seen from here). Elsewhere nothing is known here.
+fn app_session_view() -> (Option<bool>, bool) {
+    #[cfg(windows)]
+    return native::app_session()
+        .map_or((None, false), |(session, shared)| (native::session_locked(session), !shared));
+    #[cfg(not(windows))]
+    (None, false)
 }
 
 /// A sign-in form KakaoTalk keeps hidden in the tray (Windows); other platforms show theirs.
