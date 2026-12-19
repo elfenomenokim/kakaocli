@@ -69,12 +69,12 @@ AI 에이전트가 내 대화를 읽을 수 있습니다. 비밀번호를 누구
 
 ## 설치
 
-하나만 고르세요. 릴리스는 [v0.1.3 페이지](../../releases/tag/v0.1.3)에 있고, 모든 파일의 체크섬은 거기 `SHA256SUMS.txt`에 있습니다.
+하나만 고르세요. 릴리스는 [v0.1.4 페이지](../../releases/tag/v0.1.4)에 있고, 모든 파일의 체크섬은 거기 `SHA256SUMS.txt`에 있습니다.
 
 | 쓰는 환경 | 설치 |
 |---|---|
-| **macOS** (Apple silicon·Intel 공용 universal 바이너리 하나) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.3/kakaocli-0.1.3-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
-| **Windows x64** | [kakaocli-0.1.3-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.3/kakaocli-0.1.3-windows-x64.zip)을 받아 `%LOCALAPPDATA%\kakaocli\`에 풉니다. 로컬 OCR용 공식 Microsoft ONNX Runtime DLL이 들어 있습니다. |
+| **macOS** (Apple silicon·Intel 공용 universal 바이너리 하나) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.4/kakaocli-0.1.4-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
+| **Windows x64** | [kakaocli-0.1.4-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.4/kakaocli-0.1.4-windows-x64.zip)을 받아 `%LOCALAPPDATA%\kakaocli\`에 풉니다. 로컬 OCR용 공식 Microsoft ONNX Runtime DLL이 들어 있습니다. |
 | **Rust가 있는 모든 OS** (Linux에서는 안드로이드 경로) | `cargo install kakaocli` (Rust 1.89+). Windows는 RapidOCR에 필요한 DLL이 들어 있는 zip을 권장합니다. |
 | **소스에서 빌드** | `cargo build --release --locked`. Windows는 MSVC C++ 빌드 도구와, exe 옆에 둘 [Microsoft.ML.OnnxRuntime 1.26.0 NuGet 패키지](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.26.0)의 `onnxruntime.dll`, `onnxruntime_providers_shared.dll`도 필요합니다(패키지 SHA-256 `50cc3772668f04b8373ad65a36793f94699bc4e818f6e691fc68f1578c38ce42`). 재배포할 때는 패키지 라이선스를 함께 넣으세요. |
 

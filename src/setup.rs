@@ -318,6 +318,7 @@ pub fn run(
                 false,
                 0,
                 45,
+                false,
             ) {
                 Ok(result) => println!("sign-in: {}", result["login_state"].as_str().unwrap_or("unknown")),
                 Err(error) => eprintln!("sign-in not completed: {error:#}"),

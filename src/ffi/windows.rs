@@ -933,7 +933,8 @@ fn composer_empty(_w: &Window, edit: HWND) -> Result<bool> {
         ))
 }
 
-pub fn login_click(w: &Window, xy: [f64; 2], min_idle: u64) -> Result<()> {
+pub fn login_click(w: &Window, xy: [f64; 2], min_idle: u64, _activate: bool) -> Result<()> {
+    // The Windows click already brings the window forward for one short operation.
     click_window(w, xy, min_idle, 1)
 }
 /// Bring a window to the front for one short operation.
@@ -1688,6 +1689,7 @@ pub fn list_index(main: &Window, p: &Profile, _idle: u64) -> Result<(Vec<Room>, 
         .map(|l| Room {
             name: normal(&l.text),
             pane: current,
+            me: false,
         })
         .collect();
     if p.input_y.is_some() {
@@ -1701,6 +1703,7 @@ pub fn list_index(main: &Window, p: &Profile, _idle: u64) -> Result<(Vec<Room>, 
         rooms.extend(list_rows(lines, other).into_iter().map(|l| Room {
             name: normal(&l.text),
             pane: other,
+            me: false,
         }));
         views.push(other);
         switch_pane(main, other, current)?;

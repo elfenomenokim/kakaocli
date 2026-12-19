@@ -80,6 +80,11 @@ fn write(dir: &Path, account: &Account) {
     }
 }
 
+/// The signed-in account's name from the last read, if any.
+pub fn name(dir: &Path) -> Option<String> {
+    read(dir)?.name.filter(|name| !name.trim().is_empty())
+}
+
 /// Report the signed-in account. Re-reads the app only when the cache is empty
 /// or stale, so a status call does not touch the desktop every time.
 pub fn detect(dir: &Path, main_titles: &[&str], idle: u64) -> Value {

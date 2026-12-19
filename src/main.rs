@@ -115,6 +115,10 @@ enum Verb {
         /// Accept a verified prompt that signs out another computer.
         #[arg(long)]
         confirm_logout: bool,
+        /// Bring KakaoTalk to the front before pressing the verified confirmation
+        /// (for an unattended computer nobody is using).
+        #[arg(long, requires = "confirm_logout")]
+        activate: bool,
         /// Time to wait for sign-in or phone approval.
         #[arg(long, default_value_t = 45, value_parser = clap::value_parser!(u64).range(1..=300))]
         wait_seconds: u64,
@@ -124,7 +128,12 @@ enum Verb {
         #[arg(long)]
         refresh: bool,
     },
-    Chats,
+    /// List chat rooms: open windows, then the cached Chats list (newest first).
+    Chats {
+        /// Re-read the Chats and Friends lists in KakaoTalk before answering.
+        #[arg(long)]
+        refresh: bool,
+    },
     /// List friends on the Android KakaoTalk screen.
     Friends,
     /// List joined Open Chat rooms on the Android KakaoTalk screen.
@@ -638,6 +647,7 @@ fn run() -> Result<()> {
     }
     if let Verb::Login {
         confirm_logout,
+        activate,
         wait_seconds,
     } = cli.verb
     {
@@ -650,6 +660,7 @@ fn run() -> Result<()> {
                 confirm_logout,
                 idle,
                 wait_seconds,
+                activate,
             )?,
         );
     }
@@ -836,44 +847,66 @@ fn run() -> Result<()> {
                 "open_chats": state.count(index::Pane::OpenChat), "open_windows": state.count(index::Pane::Open)}),
             )?;
         }
-        Verb::Chats => {
+        Verb::Chats { refresh } => {
             let mut note = None;
-            let (rooms, scope): (BTreeSet<String>, &str) = if let Some(d) = &adb {
-                (d.chats()?.into_iter().collect(), "visible")
+            let mut value = if let Some(d) = &adb {
+                let rooms: BTreeSet<String> = d.chats()?.into_iter().collect();
+                json!({"chats": rooms, "scope": "visible"})
             } else {
                 let windows = native::windows()?;
-                let mut rooms: BTreeSet<_> = windows
-                    .iter()
-                    .filter(|w| is_room(p, &w.title))
-                    .map(|w| w.title.clone())
-                    .collect();
-                let visible = windows
-                    .iter()
-                    .find(|w| {
-                        matches!(
-                            w.title.as_str(),
-                            "카카오톡" | "KakaoTalk" | "채팅" | "Chats"
-                        )
-                    })
-                    .and_then(|w| native::capture(w).ok())
-                    .and_then(|f| {
-                        let result = ocr::native_lines(&f, settings.native_ocr_timeout_ms);
-                        if result.is_none() {
-                            note = Some(ocr::NATIVE_TIMEOUT);
-                        }
-                        result
-                    })
-                    .map(ocr::chat_names)
-                    .unwrap_or_default();
-                let scope = if visible.is_empty() {
-                    "open_windows"
+                let mut rooms = Vec::new();
+                for w in windows.iter().filter(|w| is_room(p, &w.title)) {
+                    push_unique(&mut rooms, w.title.clone());
+                }
+                let open = rooms.len();
+                // With no room window open the cached Chats list still answers, in
+                // KakaoTalk's own order (newest first); --refresh re-reads it.
+                let cached = if refresh {
+                    Some(index::refresh(index_dir, p, &settings, idle)?)
                 } else {
-                    "open_windows_and_visible_rows"
+                    index::Index::read(index_dir).unwrap_or(None)
                 };
-                rooms.extend(visible);
-                (rooms, scope)
+                let listed = cached
+                    .as_ref()
+                    .map(index::Index::chat_names)
+                    .unwrap_or_default();
+                let listed_any = !listed.is_empty();
+                for name in listed {
+                    push_unique(&mut rooms, name);
+                }
+                let mut scope = match (listed_any, refresh) {
+                    (true, true) => "open_windows_and_chat_list",
+                    (true, false) => "open_windows_and_index",
+                    (false, _) => "open_windows",
+                };
+                if !listed_any {
+                    let visible = windows
+                        .iter()
+                        .find(|w| {
+                            matches!(
+                                w.title.as_str(),
+                                "카카오톡" | "KakaoTalk" | "채팅" | "Chats"
+                            )
+                        })
+                        .and_then(|w| native::capture(w).ok())
+                        .and_then(|f| {
+                            let result = ocr::native_lines(&f, settings.native_ocr_timeout_ms);
+                            if result.is_none() {
+                                note = Some(ocr::NATIVE_TIMEOUT);
+                            }
+                            result
+                        })
+                        .map(ocr::chat_names)
+                        .unwrap_or_default();
+                    if !visible.is_empty() {
+                        scope = "open_windows_and_visible_rows";
+                    }
+                    for name in visible {
+                        push_unique(&mut rooms, name);
+                    }
+                }
+                json!({"chats": rooms, "scope": scope, "open_windows": open})
             };
-            let mut value = json!({"chats": rooms, "scope": scope});
             if let Some(note) = note {
                 value["note"] = json!(note);
             }
@@ -929,7 +962,7 @@ fn run() -> Result<()> {
                         read_target(p, &settings, title, native::windows()?)?
                     } else {
                         let (window, route, source) =
-                            index::resolve(p, &settings, index_dir, &chat, idle)?;
+                            index::resolve(p, &settings, index_dir, &chat, idle, true)?;
                         // `open_exact` means the room was already open before this run.
                         if route != "open_exact" {
                             opened_here = Some(window.clone());
@@ -1032,7 +1065,7 @@ fn run() -> Result<()> {
                     ensure!(!require_open, "the verified room is no longer open; nothing sent");
                     // Send needs the room open, so open it the same way read does
                     // (indexed row click) and keep the exact-title guard afterwards.
-                    let opened = index::resolve(p, &settings, &dir, &chat, idle)?.0;
+                    let opened = index::resolve(p, &settings, &dir, &chat, idle, false)?.0;
                     ensure!(
                         exact_room(p, &chat, &opened, false),
                         "KakaoTalk opened a different room; open the exact chat before sending"
@@ -1072,11 +1105,19 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// Add a room name once, comparing the folded form.
+fn push_unique(rooms: &mut Vec<String>, name: String) {
+    let key = fold(&name);
+    if !key.is_empty() && !rooms.iter().any(|r| fold(r) == key) {
+        rooms.push(name);
+    }
+}
+
 /// Report a missing or stopped desktop app instead of returning an empty list.
 fn desktop_ready(verb: &Verb) -> Result<()> {
     if !matches!(
         verb,
-        Verb::Chats
+        Verb::Chats { .. }
             | Verb::Friends
             | Verb::OpenChats
             | Verb::Read { .. }

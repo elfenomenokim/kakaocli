@@ -401,7 +401,7 @@ pub fn login_fill(window: &Window, creds: &crate::keys::KakaoCredentials, idle: 
     Ok(())
 }
 
-pub fn login_click(window: &Window, _xy: [f64; 2], idle: u64) -> Result<()> {
+pub fn login_click(window: &Window, _xy: [f64; 2], idle: u64, activate: bool) -> Result<()> {
     navigation_guard(idle)?;
     ensure!(
         ax_allowed(),
@@ -428,6 +428,27 @@ pub fn login_click(window: &Window, _xy: [f64; 2], idle: u64) -> Result<()> {
                 && (text.contains("log out and") || text.contains("sign out and"))),
         "not a verified KakaoTalk other-device prompt"
     );
+    if activate {
+        // Only on a computer nobody is using: bring KakaoTalk and this login
+        // window forward so the verified prompt can be confirmed.
+        let app = apps()
+            .iter()
+            .find(|r| r.processIdentifier() == pid)
+            .context("KakaoTalk exited")?;
+        app.activateWithOptions(NSApplicationActivationOptions::empty());
+        let _ = unsafe { AXUIElementPerformAction(&*win, &CFString::from_str("AXRaise")) };
+        for _ in 0..25 {
+            let front = workspace()
+                .frontmostApplication()
+                .is_some_and(|a| a.processIdentifier() == pid);
+            if front
+                && ax_get(&ax, "AXFocusedWindow").is_some_and(|a| *a == *win || *a == *sheet)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(40));
+        }
+    }
     let focused = ax_get(&ax, "AXFocusedWindow");
     ensure!(
         workspace()
@@ -521,6 +542,12 @@ fn row_name(text: &[CFRetained<CFType>], pane: Pane) -> Option<String> {
         && !name.chars().any(char::is_control)
         && (pane != Pane::Friend || !header.contains(&name.as_str())))
     .then_some(name)
+}
+/// KakaoTalk marks the self chat (나와의 채팅) in the Chats list with a "me" badge.
+fn is_me_row(controls: &[CFRetained<CFType>]) -> bool {
+    controls.iter().any(|e| {
+        role(e, "AXImage") && label(e).is_some_and(|s| s.trim().eq_ignore_ascii_case("badge me"))
+    })
 }
 fn rows(table: &CFType) -> Vec<CFRetained<CFType>> {
     let rows = children(table, "AXRows");
@@ -722,10 +749,16 @@ fn scan(win: &CFType, which: Pane, rooms: &mut Vec<Room>, views: &mut Vec<Pane>)
                 rooms.push(Room {
                     name: name.clone(),
                     pane: Pane::OpenChat,
+                    me: false,
                 });
                 tagged = true;
             }
-            rooms.push(Room { name, pane: which });
+            let me = which == Pane::Chat && is_me_row(&controls);
+            rooms.push(Room {
+                name,
+                pane: which,
+                me,
+            });
         }
         views.push(which);
         if tagged {
@@ -770,30 +803,92 @@ pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Res
         matching_window(&ax, main).context("KakaoTalk main Accessibility window not found")?;
     let pid = main.pid as i32;
     let _front = raise(&ax, &win, pid, idle)?;
+    let mut searched = false;
+    let opened = open_in_lists(&ax, &win, pid, p, target, &mut searched);
+    // Leave no search text behind in the main window, whether or not the room opened.
+    // After a successful open the room is in front, so the reset uses AX presses that
+    // need no focus.
+    if searched && let Some(field) = search_field(&win) {
+        if opened.is_err() {
+            let _ = clear_search(&ax, &win, pid, &field);
+        } else {
+            let _ = reset_search_in_background(&win, &field);
+        }
+    }
+    opened
+}
+
+/// Empty and close the main window's search without focus or pointer input.
+fn reset_search_in_background(win: &CFType, field: &CFType) -> Result<()> {
+    let cancel = children(field, "AXChildren")
+        .into_iter()
+        .find(|e| role(e, "AXButton") && matches!(label(e).as_deref(), Some("취소" | "Cancel")))
+        .context("search cancel is not verifiable")?;
+    ensure!(
+        unsafe { AXUIElementPerformAction(&*cancel, &CFString::from_str("AXPress")) } == 0,
+        "cannot clear the KakaoTalk search"
+    );
+    for _ in 0..10 {
+        sleep(Duration::from_millis(40));
+        match search_field(win) {
+            None => return Ok(()),
+            Some(field) if ax_string(&field, "AXValue").as_deref() == Some("") => break,
+            Some(_) => {}
+        }
+    }
+    let field = search_field(win);
+    ensure!(
+        field.as_ref().is_none_or(|f| ax_string(f, "AXValue").as_deref() == Some("")),
+        "KakaoTalk search did not clear"
+    );
+    if field.is_some()
+        && let Some(button) = children(win, "AXChildren")
+            .into_iter()
+            .find(|e| role(e, "AXButton") && matches!(label(e).as_deref(), Some("검색" | "Search")))
+    {
+        let _ = unsafe { AXUIElementPerformAction(&*button, &CFString::from_str("AXPress")) };
+        sleep(Duration::from_millis(80));
+    }
+    Ok(())
+}
+
+fn open_in_lists(
+    ax: &CFType,
+    win: &CFType,
+    pid: i32,
+    p: &Profile,
+    target: &Room,
+    searched: &mut bool,
+) -> Result<Window> {
+    // The self chat (`me`) is a Chats row with KakaoTalk's "me" badge; a chat or
+    // friend with the same display name is a different room.
+    let wanted = |row: &CFType, which: Pane| {
+        let controls = row_controls(row);
+        row_name(&controls, which).as_deref() == Some(target.name.as_str())
+            && (!target.me || is_me_row(&controls))
+    };
     let panes: &[Pane] = if target.pane == Pane::Friend {
         &[Pane::Friend]
+    } else if target.me {
+        &[Pane::Chat]
     } else {
         &[Pane::Chat, Pane::Friend]
     };
     for &which in panes {
-        switch(&ax, &win, pid, which)?;
+        switch(ax, win, pid, which)?;
         // A visible exact row opens without a search. Search results can mix a
         // chat room and a friend with the same name, which is ambiguous; the
         // rendered list in the target pane is not.
-        if let Some((scroll, list)) = table(&win) {
+        if let Some((scroll, list)) = table(win) {
             let visible: Vec<_> = children(&list, "AXChildren")
                 .into_iter()
-                .filter(|row| {
-                    role(row, "AXRow")
-                        && row_name(&row_controls(row), which).as_deref()
-                            == Some(target.name.as_str())
-                })
+                .filter(|row| role(row, "AXRow") && wanted(row, which))
                 .collect();
             let viewport = ax_rect(&scroll).context("list viewport unavailable")?;
             if visible.len() == 1
                 && ax_rect(&visible[0]).is_some_and(|r| in_rect(center(r), viewport))
             {
-                click(&ax, &win, pid, &visible[0], 2, viewport)?;
+                click(ax, win, pid, &visible[0], 2, viewport)?;
                 for attempt in 0..10 {
                     if let Some(room) = windows()?
                         .into_iter()
@@ -806,19 +901,16 @@ pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Res
                 }
             }
         }
-        set_search(&ax, &win, pid, &target.name)?;
+        *searched = true;
+        set_search(ax, win, pid, &target.name)?;
         for _ in 0..6 {
-            focused(&ax, &win, pid)?;
-            if let Some((scroll, list)) = table(&win) {
+            focused(ax, win, pid)?;
+            if let Some((scroll, list)) = table(win) {
                 // Use the rendered rows for clicks: AXRows may return virtual or stale rows
                 // before the asynchronous search updates the viewport.
                 let matches: Vec<_> = children(&list, "AXChildren")
                     .into_iter()
-                    .filter(|row| {
-                        role(row, "AXRow")
-                            && row_name(&row_controls(row), which).as_deref()
-                                == Some(target.name.as_str())
-                    })
+                    .filter(|row| role(row, "AXRow") && wanted(row, which))
                     .collect();
                 // Kakao search lists Chats before Friends, and a chat room and a
                 // friend can share a display name. Prefer the first rendered exact
@@ -829,7 +921,7 @@ pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Res
                     .first()
                     .filter(|r| ax_rect(r).is_some_and(|r| in_rect(center(r), viewport)))
                 {
-                    click(&ax, &win, pid, row, 2, viewport)?;
+                    click(ax, win, pid, row, 2, viewport)?;
                     for attempt in 0..10 {
                         if let Some(room) = windows()?
                             .into_iter()

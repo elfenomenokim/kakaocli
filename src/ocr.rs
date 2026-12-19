@@ -559,10 +559,20 @@ fn to_messages(rows: Vec<Bubble>, settings: &Settings) -> Vec<Message> {
 }
 
 pub const NATIVE_TIMEOUT: &str = "native_ocr_timeout";
+#[cfg(target_os = "macos")]
+const COLD_VISION_TIMEOUT_MS: u64 = 45_000;
 
 #[cfg(target_os = "macos")]
 pub fn native_lines(frame: &RgbImage, timeout_ms: u64) -> Option<Vec<Line>> {
     use std::{sync::mpsc, time::Duration};
+    // The first Vision request of a newly installed binary compiles Apple's model:
+    // 14.2 s on M4 (2026-12-19) against 0.2 s afterwards. Wait for that one instead of
+    // reporting a timeout and sending every read after an install to the cloud.
+    let timeout_ms = if native::vision_warm() {
+        timeout_ms
+    } else {
+        timeout_ms.max(COLD_VISION_TIMEOUT_MS)
+    };
     let started = Instant::now();
     let frame = frame.clone();
     let (tx, rx) = mpsc::sync_channel(1);
@@ -576,7 +586,11 @@ pub fn native_lines(frame: &RgbImage, timeout_ms: u64) -> Option<Vec<Line>> {
         return Some(Vec::new());
     }
     match rx.recv_timeout(Duration::from_millis(timeout_ms).saturating_sub(started.elapsed())) {
-        Ok(lines) => lines,
+        Ok(Some(lines)) => {
+            native::mark_vision_warm();
+            Some(lines)
+        }
+        Ok(None) => None,
         Err(mpsc::RecvTimeoutError::Timeout) => None,
         Err(mpsc::RecvTimeoutError::Disconnected) => Some(Vec::new()),
     }
@@ -742,12 +756,9 @@ pub fn read(
                     }
                     continue;
                 };
-                // Vision also scores counters and wrapped fragments; use the frame mean.
-                let (n, sum) = lines
-                    .iter()
-                    .filter_map(|l| l.score)
-                    .fold((0, 0.0), |(n, sum), score| (n + 1, sum + score));
-                let weak = mac && (n == 0 || sum / (n as f32) < 0.85);
+                // Vision also scores counters and wrapped fragments; use the frame mean
+                // over message text (see text_confidence).
+                let weak = mac && text_confidence(&lines).is_none_or(|mean| mean < 0.85);
                 let rows = parse(lines);
                 if verified_empty && rows.is_empty() {
                     return Ok((Vec::new(), "none", Some("no_visible_messages")));
@@ -818,6 +829,23 @@ fn flat_history(frame: &RgbImage) -> bool {
 
 pub fn is_time(text: &str) -> bool {
     CLOCK.is_match(text.trim())
+}
+
+/// Mean Vision confidence over message text, leaving out clock stamps and date
+/// dividers. Vision scores those 0.5 even when it reads them right: on a clean
+/// self-chat frame (M4, 2026-12-19) every "오후 3:03" scored 0.5 and every message
+/// 1.0, so the frame mean of 0.83 sent each read to the cloud fallback.
+fn text_confidence(lines: &[Line]) -> Option<f32> {
+    let (n, sum) = lines
+        .iter()
+        .filter(|l| {
+            let text = l.text.trim();
+            !is_time(text) && !DATE.is_match(text)
+        })
+        .filter_map(|l| l.score)
+        .fold((0u32, 0.0f32), |(n, sum), score| (n + 1, sum + score));
+    #[allow(clippy::cast_precision_loss)]
+    (n > 0).then(|| sum / n as f32)
 }
 
 pub fn chat_names(lines: Vec<Line>) -> Vec<String> {
@@ -920,6 +948,24 @@ mod tests {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "안녕하세요");
+    }
+
+    #[test]
+    fn clock_stamps_do_not_make_a_clean_frame_weak() {
+        let mut lines = vec![
+            line("회의는 3시에 합니다", 0.10, 0.30, 0.40, 0.02),
+            line("오후 3:03", 0.52, 0.31, 0.10, 0.02),
+            line("2026년 12월 5일 토요일", 0.30, 0.20, 0.20, 0.015),
+            line("네 알겠습니다", 0.10, 0.40, 0.30, 0.02),
+            line("오후 3:04", 0.42, 0.41, 0.10, 0.02),
+        ];
+        for (line, score) in lines.iter_mut().zip([1.0, 0.5, 0.5, 1.0, 0.5]) {
+            line.score = Some(score);
+        }
+        assert_eq!(text_confidence(&lines), Some(1.0));
+        lines[3].score = Some(0.5);
+        assert_eq!(text_confidence(&lines), Some(0.75));
+        assert_eq!(text_confidence(&lines[1..3]), None);
     }
 
     #[test]

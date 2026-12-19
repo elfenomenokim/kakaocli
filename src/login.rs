@@ -170,7 +170,7 @@ pub fn continue_if_needed(p: &Profile, store: &crate::keys::Store, idle: u64) ->
                 | "other_device_confirmation_required"
                 | "device_verification_required"
         ) {
-            let result = run(p, store, false, idle, 45)?;
+            let result = run(p, store, false, idle, 45, false)?;
             anyhow::ensure!(
                 result["signed_in"] == true,
                 "KakaoTalk sign-in needed; run kakaocli login: {}",
@@ -191,6 +191,7 @@ pub fn run(
     confirm_logout: bool,
     idle: u64,
     wait_seconds: u64,
+    activate: bool,
 ) -> Result<Value> {
     #[cfg(any(windows, target_os = "macos"))]
     {
@@ -221,7 +222,7 @@ pub fn run(
                         .confirm
                         .as_ref()
                         .context("KakaoTalk's confirmation button is not verifiable")?;
-                    native::login_click(window, *xy, if submitted { 0 } else { idle })?;
+                    native::login_click(window, *xy, if submitted { 0 } else { idle }, activate)?;
                     confirmed = true;
                 }
                 "device_verification_required" if !verification => {
@@ -241,7 +242,7 @@ pub fn run(
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = (p, store, confirm_logout, idle, wait_seconds);
+        let _ = (p, store, confirm_logout, idle, wait_seconds, activate);
         anyhow::bail!("desktop login is supported on macOS and Windows only")
     }
 }

@@ -24,6 +24,22 @@ pub enum Pane {
 pub struct Room {
     pub name: String,
     pub pane: Pane,
+    /// The self chat (나와의 채팅), marked by KakaoTalk's "me" badge in the Chats list.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub me: bool,
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Names that mean the person's own chat rather than a room title.
+const SELF_ALIASES: [&str; 8] = [
+    "나와의 채팅", "나와의채팅", "나", "나에게", "내 채팅", "me", "self", "myself",
+];
+pub fn is_self_alias(query: &str) -> bool {
+    let query = crate::fold(query);
+    SELF_ALIASES.iter().any(|alias| crate::fold(alias) == query)
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -58,11 +74,34 @@ impl Index {
     pub fn views(&self) -> &[Pane] {
         &self.views
     }
+    /// Chats-list names, the ones used most recently through this tool first,
+    /// then in the list's own order (KakaoTalk lists newest first).
+    pub fn chat_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self
+            .rooms
+            .iter()
+            .filter(|r| matches!(r.pane, Pane::Chat | Pane::OpenChat))
+            .map(|r| r.name.clone())
+            .collect();
+        names.sort_by_key(|name| std::cmp::Reverse(self.recent.get(&normal(name)).copied().unwrap_or(0)));
+        let mut seen = std::collections::BTreeSet::new();
+        names.retain(|name| seen.insert(crate::fold(name)));
+        names
+    }
+    /// The self chat recorded by the last Chats-list scan.
+    pub fn me(&self) -> Option<&Room> {
+        self.rooms.iter().find(|r| r.me)
+    }
+    fn has_exact(&self, query: &str) -> bool {
+        let query = crate::fold(query);
+        self.rooms.iter().any(|r| crate::fold(&r.name) == query)
+    }
     fn mark_recent(&mut self, dir: &Path, name: &str) -> Result<()> {
         if !self.rooms.iter().any(|r| normal(&r.name) == normal(name)) {
             self.rooms.push(Room {
                 name: name.to_owned(),
                 pane: Pane::Open,
+                me: false,
             });
         }
         let time = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()).unwrap_or(u64::MAX);
@@ -88,6 +127,7 @@ pub fn refresh(dir: &Path, p: &Profile, settings: &Settings, idle: u64) -> Resul
         .map(|w| Room {
             name: normal(&w.title),
             pane: Pane::Open,
+            me: false,
         })
         .collect();
     let mut views = vec![Pane::Open];
@@ -114,8 +154,10 @@ pub fn refresh(dir: &Path, p: &Profile, settings: &Settings, idle: u64) -> Resul
             .into_iter()
             .filter(|room| !views.contains(&room.pane)),
     );
-    rooms.sort_by(|a, b| a.pane.cmp(&b.pane).then(a.name.cmp(&b.name)));
-    rooms.dedup_by(|a, b| a.pane == b.pane && a.name == b.name);
+    // Keep each list in KakaoTalk's own order (the Chats list is newest first).
+    rooms.sort_by_key(|room| room.pane);
+    let mut seen = std::collections::BTreeSet::new();
+    rooms.retain(|room| seen.insert((room.pane, room.name.clone(), room.me)));
     let index = Index {
         rooms,
         views,
@@ -135,7 +177,13 @@ pub fn refresh_android(dir: &Path, device: &crate::android::Device) -> Result<In
         views: lists.iter().map(|(pane, _)| *pane).collect(),
         rooms: lists
             .into_iter()
-            .flat_map(|(pane, names)| names.into_iter().map(move |name| Room { name, pane }))
+            .flat_map(|(pane, names)| {
+                names.into_iter().map(move |name| Room {
+                    name,
+                    pane,
+                    me: false,
+                })
+            })
             .collect(),
         recent: BTreeMap::new(),
     };
@@ -359,12 +407,53 @@ fn semantic_miss<'a>(
     (d + p == tokens.len()).then_some((*room, source))
 }
 
+fn open_self(
+    p: &Profile,
+    settings: &Settings,
+    dir: &Path,
+    index: Option<Index>,
+    idle: u64,
+) -> Result<(Window, &'static str, &'static str)> {
+    let mut index = match index {
+        Some(state) if state.me().is_some() => state,
+        _ => refresh(dir, p, settings, idle)?,
+    };
+    let me = index.me().cloned().context(
+        "KakaoTalk's Chats list shows no 나와의 채팅 (self chat); open it once in KakaoTalk and retry",
+    )?;
+    let windows = native::windows()?;
+    if windows.iter().any(|w| exact_room(p, &me.name, w, true)) {
+        let _ = index.mark_recent(dir, &me.name);
+        return Ok((
+            crate::read_target(p, settings, &me.name, windows)?,
+            "open_self_chat",
+            "self",
+        ));
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let main = windows
+            .iter()
+            .find(|w| p.main.contains(&w.title.as_str()))
+            .context("KakaoTalk main window is not open")?;
+        let opened = native::open_indexed(main, p, &me, idle)?;
+        let _ = index.mark_recent(dir, &me.name);
+        Ok((opened, "self_chat", "self"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (&mut index, idle);
+        bail!("open the self chat in KakaoTalk first: {}", crate::visible_text(&me.name))
+    }
+}
+
 pub fn resolve(
     p: &Profile,
     settings: &Settings,
     dir: &Path,
     query: &str,
     idle: u64,
+    aliases: bool,
 ) -> Result<(Window, &'static str, &'static str)> {
     let query = normal(query);
     ensure!(!query.is_empty(), "chat must not be empty");
@@ -375,6 +464,17 @@ pub fn resolve(
             let _ = index.mark_recent(dir, &query);
         }
         return Ok((target, "open_exact", "exact"));
+    }
+    // Reads also accept the person's own chat by alias ("나와의 채팅", "나") or by the
+    // signed-in account name when no room or friend has that exact name.
+    if aliases {
+        let index = Index::read(dir).unwrap_or(None);
+        let own_name = crate::account::name(dir)
+            .is_some_and(|name| crate::fold(&name) == crate::fold(&query))
+            && !index.as_ref().is_some_and(|state| state.has_exact(&query));
+        if is_self_alias(&query) || own_name {
+            return open_self(p, settings, dir, index, idle);
+        }
     }
     // An exact name opens at once; the list scan below is for partial names.
     #[cfg(windows)]
@@ -412,6 +512,7 @@ pub fn resolve(
                 Room {
                     name: query.clone(),
                     pane: Pane::Chat,
+                    me: false,
                 },
                 "exact_search",
             ));
@@ -475,7 +576,11 @@ mod tests {
     use crate::Settings;
 
     fn room(name: &str, pane: Pane) -> Room {
-        Room { name: name.into(), pane }
+        Room {
+            name: name.into(),
+            pane,
+            me: false,
+        }
     }
 
     #[test]
@@ -499,6 +604,36 @@ mod tests {
             .expect("one deduplicated candidate");
         assert_eq!(found.pane, Pane::Chat);
         assert_eq!(source, "exact");
+    }
+
+    #[test]
+    fn self_aliases_fold_case_and_spacing() {
+        assert!(is_self_alias("나와의 채팅"));
+        assert!(is_self_alias(" 나와의채팅 "));
+        assert!(is_self_alias("Me"));
+        assert!(!is_self_alias("나비"));
+        assert!(!is_self_alias("Fenok"));
+    }
+
+    #[test]
+    fn chat_names_keep_list_order_after_recent_use() {
+        let mut me = room("Me", Pane::Chat);
+        me.me = true;
+        let index = Index {
+            rooms: vec![
+                room("Newest", Pane::Chat),
+                me.clone(),
+                room("Older", Pane::Chat),
+                room("Friend only", Pane::Friend),
+                room("Older", Pane::OpenChat),
+            ],
+            recent: BTreeMap::from([("Older".to_owned(), 5)]),
+            views: vec![],
+        };
+        assert_eq!(index.chat_names(), ["Older", "Newest", "Me"]);
+        assert_eq!(index.me(), Some(&me));
+        let saved = serde_json::to_string(&index.rooms[0]).unwrap();
+        assert!(!saved.contains("\"me\""), "plain rooms keep the old file shape: {saved}");
     }
 
     #[test]

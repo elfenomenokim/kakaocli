@@ -397,15 +397,38 @@ pub fn run_vision_worker(frame: &RgbImage) -> Result<Option<Vec<Line>>> {
     Ok(Some(serde_json::from_slice(&result.stdout)?))
 }
 
+/// A marker per installed binary (path, size, modification time) that its Vision
+/// model is compiled. It lives in the temp directory, so a reboot that clears the
+/// compiled model also clears the marker.
+fn vision_warm_marker() -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let exe = std::env::current_exe().ok()?;
+    let meta = std::fs::metadata(&exe).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (&exe, meta.len(), meta.modified().ok()).hash(&mut hasher);
+    Some(
+        std::env::temp_dir()
+            .join("kakaocli")
+            .join(format!("vision-warm-{:016x}", hasher.finish())),
+    )
+}
+pub fn vision_warm() -> bool {
+    vision_warm_marker().is_some_and(|marker| marker.is_file())
+}
+pub fn mark_vision_warm() {
+    if let Some(marker) = vision_warm_marker()
+        && let Some(dir) = marker.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+    {
+        let _ = std::fs::write(marker, b"");
+    }
+}
+
 pub fn vision_worker_main() -> Result<i32> {
     // Let a cold Vision compile finish if a read times out. Never leave a resident service.
     unsafe {
         alarm(90);
     }
-    let dir = std::env::temp_dir().join("kakaocli");
-    let Ok(_lock) = crate::state_file(&dir, "vision-worker") else {
-        return Ok(VISION_WORKER_BUSY);
-    };
     let mut stdin = std::io::stdin().lock();
     let mut width = [0u8; 4];
     let mut height = [0u8; 4];
@@ -420,6 +443,20 @@ pub fn vision_worker_main() -> Result<i32> {
     let mut bytes = vec![0; count as usize * 3];
     stdin.read_exact(&mut bytes)?;
     let frame = RgbImage::from_raw(width, height, bytes).context("invalid Vision worker frame")?;
+    // One Vision request at a time. A worker still finishing an earlier request (the
+    // first one after an install compiles Apple's model) is waited for instead of being
+    // reported busy at once, which the caller read as an OCR timeout.
+    let dir = std::env::temp_dir().join("kakaocli");
+    let started = std::time::Instant::now();
+    let _lock = loop {
+        match crate::state_file(&dir, "vision-worker") {
+            Ok(lock) => break lock,
+            Err(_) if started.elapsed() < Duration::from_secs(20) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return Ok(VISION_WORKER_BUSY),
+        }
+    };
     let lines = autoreleasepool(|_| ocr(&frame))?;
     serde_json::to_writer(std::io::stdout().lock(), &lines)?;
     Ok(0)

@@ -6,16 +6,37 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-19
+
 ### Added
 
 - `status --refresh-account` (Android) reads the account name, email and phone from KakaoTalk's
   own profile screen. It moves the phone's screen, so it runs only when you ask for it.
+- `read --chat` accepts your own chat as "나와의 채팅", "나", "me" or your signed-in account name
+  (macOS). It opens the Chats row that KakaoTalk marks with the "me" badge, never a room or Open
+  Chat that only shares its name. Sends still need the exact room title.
+- `login --confirm-logout --activate` brings KakaoTalk to the front before pressing the verified
+  "sign out the other computer" prompt. Use it only on a computer nobody is using.
+- `chats --refresh` re-reads the Chats and Friends lists before answering.
 
 ### Changed
 
+- `chats` answers when no room window is open: open rooms first, then the cached Chats list in
+  KakaoTalk's own order (newest first). The index keeps that order instead of sorting by name.
 - Android `status` no longer touches the phone's screen. It reads the KakaoTalk account from
   Android's account list and falls back to the last saved read. `account.source` says
   `android_account_manager` or `cache`, and a cached account alone no longer reports `signed_in: true`.
+
+### Fixed
+
+- macOS reads no longer fall back to the cloud on clean frames. Vision scores clock stamps and
+  date dividers 0.5 even when it reads them right, which pulled the frame mean under the 0.85
+  threshold; the threshold now uses message text only.
+- The first Vision request after installing a new binary compiles Apple's model (about 14 s on an
+  M4). That request is now waited for once instead of being reported as `native_ocr_timeout`,
+  and a read that arrives while another Vision request runs waits for it instead of timing out.
+- Opening a room through KakaoTalk's search clears and closes the search afterwards, whether or
+  not the room opened, so the main window shows the full list again.
 
 ## [0.1.3] - 2026-12-09
 
