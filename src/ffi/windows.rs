@@ -627,16 +627,19 @@ fn ocr_region(frame: &RgbImage, part: [f32; 4]) -> Result<Vec<Line>> {
         .collect())
 }
 /// Wait until a room this run opened shows its conversation. 26.11 shows the new window
-/// blank for a moment, and a capture then read no text at all (2026-12-19). Two painted
-/// captures in a row end the wait; an empty room ends it at the limit.
+/// blank for a moment, then paints it in steps; a capture in between read no text at all
+/// (2026-12-19). The wait ends when a painted capture repeats unchanged; an empty or
+/// animated room ends it at the limit.
 pub fn wait_drawn(w: &Window) {
     let started = std::time::Instant::now();
-    let mut painted = 0;
-    while painted < 2 && started.elapsed() < Duration::from_millis(1200) {
-        painted = if capture(w).is_ok_and(|frame| !blank(&frame)) { painted + 1 } else { 0 };
-        if painted < 2 {
-            std::thread::sleep(Duration::from_millis(50));
+    let mut last = None;
+    while started.elapsed() < Duration::from_millis(1200) {
+        let now = capture(w).ok().filter(|frame| !blank(frame)).map(|frame| crate::digest(frame.as_raw()));
+        if now.is_some() && now == last {
+            break;
         }
+        last = now;
+        std::thread::sleep(Duration::from_millis(50));
     }
     crate::timing::lap("draw_wait", started);
 }
@@ -1689,7 +1692,7 @@ fn search_and_open(main: &Window, p: &Profile, name: &str, self_chat: bool) -> R
         let entered = std::time::Instant::now();
         for (message, lparam) in [(WM_KEYDOWN, 0x1c_0001), (WM_KEYUP, 0xc01c_0001)] {
             unsafe { PostMessageW(Some(field), message, WPARAM(VK_RETURN.0 as usize), LPARAM(lparam))? };
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(15));
         }
         if let Some(open) = wait_for_room(p, name, 24) {
             crate::timing::lap("room_open", entered);
@@ -2022,7 +2025,8 @@ pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Res
 
 /// The opened room with that exact title, once KakaoTalk exposes it.
 fn wait_for_room(p: &Profile, name: &str, polls: usize) -> Option<Window> {
-    for _ in 0..polls {
+    // Checked every 25 ms over the same time as `polls` checks 100 ms apart.
+    for _ in 0..polls * 4 {
         let found: Vec<Window> = windows()
             .ok()?
             .into_iter()
@@ -2034,7 +2038,7 @@ fn wait_for_room(p: &Profile, name: &str, polls: usize) -> Option<Window> {
         if let Some(open) = found.into_iter().next() {
             return Some(open);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(25));
     }
     None
 }
@@ -2219,6 +2223,47 @@ pub fn chat_list_shown(main: &Window) -> bool {
     list_search_field(main).is_some()
         && list_view(main).is_ok_and(|(list, _)| unsafe { IsWindowVisible(list) }.as_bool())
         && !login_required()
+}
+/// KakaoTalk's sign-in form, shown or hidden in the tray: a top-level `EVA_Window` holding a
+/// password field. The signed-in main window is `EVA_Window_Dblclk`; a tray-only app has no
+/// visible window, so `status` guessed "signed in" from the stored account while the form
+/// waited hidden (three Windows PCs, 2026-12-19).
+pub fn sign_in_form_present() -> bool {
+    unsafe extern "system" fn child(h: HWND, ptr: LPARAM) -> BOOL {
+        let mut name = [0u16; 64];
+        let n = unsafe { GetClassNameW(h, &mut name) }.max(0) as usize;
+        let class = String::from_utf16_lossy(&name[..n]).to_ascii_lowercase();
+        let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
+        if (class == "edit" || class.starts_with("richedit")) && style & ES_PASSWORD as u32 != 0 {
+            unsafe { *(ptr.0 as *mut bool) = true };
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    unsafe extern "system" fn top(h: HWND, arg: LPARAM) -> BOOL {
+        let (pids, found) = unsafe { &mut *(arg.0 as *mut (Vec<u32>, bool)) };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        let mut name = [0u16; 64];
+        let n = unsafe { GetClassNameW(h, &mut name) }.max(0) as usize;
+        if pids.contains(&pid) && String::from_utf16_lossy(&name[..n]) == "EVA_Window" {
+            unsafe {
+                let _ = EnumChildWindows(Some(h), Some(child), LPARAM(found as *mut bool as isize));
+            }
+            if *found {
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let Ok(pids) = app_pids() else {
+        return false;
+    };
+    let mut state = (pids, false);
+    unsafe {
+        let _ = EnumWindows(Some(top), LPARAM(&mut state as *mut (Vec<u32>, bool) as isize));
+    }
+    state.1
 }
 pub fn login_required() -> bool {
     unsafe extern "system" fn visit(child: HWND, ptr: LPARAM) -> BOOL {

@@ -788,7 +788,7 @@ fn run() -> Result<()> {
                         | "device_verification_required"
                 );
                 json!({"running": running, "screen_locked": locked,
-                    "login_window_detected": login_ui || login_title || native::login_required(),
+                    "login_window_detected": login_ui || login_title || native::login_required() || hidden_sign_in_form(),
                     "login_state": login_state,
                     "window_count": win.map(Vec::len), "open_room_count": rooms,
                     "window_error": windows.err().map(|e| e.to_string()), "send_layout_known": true,
@@ -963,6 +963,11 @@ fn run() -> Result<()> {
             // A room this invocation opened for the read is closed again afterwards, also
             // when the read fails; a window the person already had open is left alone.
             let mut opened_here = CloseOnDrop(None);
+            // The local OCR models load while the room is found (Windows reads RapidOCR first).
+            #[cfg(windows)]
+            if adb.is_none() {
+                rapidocr::warm(&settings);
+            }
             loop {
                 let start = Instant::now();
                 let mut phase = BTreeMap::new();
@@ -1128,6 +1133,14 @@ impl Drop for CloseOnDrop {
             let _ = native::close_window(&window);
         }
     }
+}
+
+/// A sign-in form KakaoTalk keeps hidden in the tray (Windows); other platforms show theirs.
+fn hidden_sign_in_form() -> bool {
+    #[cfg(windows)]
+    return native::sign_in_form_present();
+    #[cfg(not(windows))]
+    false
 }
 
 /// Add a room name once, comparing the folded form.

@@ -179,6 +179,16 @@ pub fn read(frame: &RgbImage, settings: &Settings) -> Result<Vec<Line>> {
     let mut state = ENGINE
         .lock()
         .map_err(|_| anyhow::anyhow!("RapidOCR session unavailable"))?;
+    load(&mut state, dir)?;
+    state
+        .as_mut()
+        .expect("initialized engine")
+        .1
+        .recognize(frame)
+}
+
+/// Load the models once per process (0.18-0.2 s on Windows, 2026-12-19).
+fn load(state: &mut Option<(PathBuf, Engine)>, dir: PathBuf) -> Result<()> {
     if state.as_ref().is_none_or(|(path, _)| path != &dir) {
         #[cfg(windows)]
         ort::init_from(runtime_path().context("ONNX Runtime DLL path unavailable")?)
@@ -189,11 +199,24 @@ pub fn read(frame: &RgbImage, settings: &Settings) -> Result<Vec<Line>> {
         let recognizer = model_bytes(&dir, &REC)?;
         *state = Some((dir, Engine::new(&detector, &recognizer)?));
     }
-    state
-        .as_mut()
-        .expect("initialized engine")
-        .1
-        .recognize(frame)
+    Ok(())
+}
+
+/// Start loading the models in the background while the room is being found, so the
+/// read does not wait for them afterwards. A failure here is left to `read` to report.
+#[cfg(windows)]
+pub fn warm(settings: &Settings) {
+    if !available(settings) {
+        return;
+    }
+    let Some(dir) = directory(settings) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        if let Ok(mut state) = ENGINE.lock() {
+            let _ = load(&mut state, dir);
+        }
+    });
 }
 
 struct Engine {

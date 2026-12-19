@@ -94,6 +94,8 @@ fn bodies(mut lines: Vec<Line>, windows_chat: Option<&RgbImage>) -> Vec<Bubble> 
     });
     let mut times = Vec::new();
     let mut result: Vec<Bubble> = Vec::new();
+    // Text outside any bubble: on Windows the sender's name sits just above their bubble.
+    let mut labels = Vec::new();
     let mut divider = false;
     for l in lines {
         if DATE.is_match(&l.text) {
@@ -112,6 +114,7 @@ fn bodies(mut lines: Vec<Line>, windows_chat: Option<&RgbImage>) -> Vec<Bubble> 
         let side = if let Some(frame) = windows_chat {
             // Do not transcribe contact labels or lettering inside images as text messages.
             let Some(side) = windows_bubble_side(frame, l.rect) else {
+                labels.push(Line { text, ..l });
                 continue;
             };
             Some(side)
@@ -148,6 +151,9 @@ fn bodies(mut lines: Vec<Line>, windows_chat: Option<&RgbImage>) -> Vec<Bubble> 
         }
         divider = false;
     }
+    if windows_chat.is_some() {
+        name_windows_senders(&mut result, &labels);
+    }
     for (y, left, r, t) in times {
         let score = |b: &Bubble| {
             let bottom = b.rect[1] + b.rect[3];
@@ -177,6 +183,30 @@ fn bodies(mut lines: Vec<Line>, windows_chat: Option<&RgbImage>) -> Vec<Bubble> 
         }
     }
     result
+}
+/// Windows 26.11 draws the sender's name just above the first of their bubbles, left-aligned
+/// with it (measured: name x 0.168, bubble x 0.175, 0.018 between them). Later bubbles from
+/// the same person carry no name until someone else speaks.
+fn name_windows_senders(bubbles: &mut [Bubble], labels: &[Line]) {
+    let mut current: Option<String> = None;
+    for bubble in bubbles.iter_mut() {
+        if bubble.side != Some("other") {
+            current = None;
+            continue;
+        }
+        let label = labels.iter().find(|l| {
+            let gap = bubble.rect[1] - (l.rect[1] + l.rect[3]);
+            (-0.005..=0.035).contains(&gap)
+                && l.rect[0] <= bubble.rect[0] + 0.005
+                && bubble.rect[0] - l.rect[0] <= 0.03
+                && l.rect[3] <= bubble.rect[3].max(0.02) * 1.4
+                && l.text.chars().any(char::is_alphabetic)
+        });
+        if let Some(label) = label {
+            current = Some(label.text.clone());
+        }
+        bubble.name.clone_from(&current);
+    }
 }
 fn hangul(c: char) -> bool {
     ('\u{ac00}'..='\u{d7a3}').contains(&c)
@@ -278,9 +308,12 @@ fn windows_bubble_side(frame: &RgbImage, rect: [f32; 4]) -> Option<&'static str>
             }
         }
     }
-    if yellow >= 8 {
+    // The top bubble can be cut by the top of the view: then only the row below the text is
+    // inside it (measured on 26.11: the first line of a room was dropped this way).
+    let cut = rect[1] < 0.1 && y.saturating_sub(pad) < h / 10;
+    if yellow >= 8 || cut && yellow >= 7 && white == 0 {
         Some("me")
-    } else if white >= 9 {
+    } else if white >= 9 || cut && white >= 7 && yellow == 0 {
         Some("other")
     } else {
         None
@@ -957,6 +990,33 @@ mod tests {
         let rows = chat_rows(&lines);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "Fen6meno");
+    }
+
+    #[test]
+    fn windows_names_come_from_the_label_above_the_bubble() {
+        // Geometry measured on Windows KakaoTalk 26.11 (names and texts replaced).
+        let bubble = |text: &str, x: f32, y: f32, side| Bubble {
+            text: text.into(),
+            rect: [x, y, 0.25, 0.033],
+            side: Some(side),
+            name: None,
+            time: None,
+        };
+        let mut bubbles = vec![
+            bubble("cut top", 0.179, 0.059, "other"),
+            bubble("one", 0.175, 0.172, "other"),
+            bubble("two", 0.176, 0.299, "other"),
+            bubble("mine", 0.60, 0.40, "me"),
+            bubble("three", 0.179, 0.547, "other"),
+        ];
+        let labels = vec![
+            line("2", 0.197, 0.010, 0.037, 0.027),
+            line("Ann", 0.168, 0.122, 0.101, 0.032),
+            line("Ann", 0.167, 0.495, 0.104, 0.035),
+        ];
+        name_windows_senders(&mut bubbles, &labels);
+        let names: Vec<_> = bubbles.iter().map(|b| b.name.as_deref()).collect();
+        assert_eq!(names, [None, Some("Ann"), Some("Ann"), None, Some("Ann")]);
     }
 
     #[test]

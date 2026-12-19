@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-19
+
+### Changed
+
+- Windows reads load the local OCR models while the room is being found and check for the opened
+  room every 25 ms instead of every 100 ms (a named-room read about 0.15 s faster).
+
+### Fixed
+
+- Windows reads name the sender: the name KakaoTalk 26.11 draws above a person's first bubble is
+  used for that bubble and the ones after it, instead of "other".
+- Windows reads keep the top message when the view cuts its bubble; RapidOCR read one line fewer
+  than the cloud reader because that line was dropped.
+- A just-opened Windows room is captured once its painting has stopped changing, not at the first
+  painted frame: 26.11 paints a room in steps, and about one read in five of a long room found no
+  text.
+- Windows `status` reports a KakaoTalk that waits at its sign-in form in the tray (or behind a
+  locked screen) as signed out; it guessed "signed in" from the stored account before.
+
 ## [0.1.6] - 2026-12-19
 
 ### Changed
