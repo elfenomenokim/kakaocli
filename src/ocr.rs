@@ -12,7 +12,7 @@ use image::{ImageFormat, ImageReader, RgbImage};
 use regex::Regex;
 use std::{collections::BTreeMap, sync::LazyLock, time::Instant};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub struct Line {
     pub text: String,
@@ -22,6 +22,10 @@ pub struct Line {
 }
 static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:(?:오전|오후)\s*)?\d{1,2}:\d{2}(?:\s*(?:AM|PM))?$").unwrap()
+});
+/// A list-row clock that OCR read without its colon ("오후 323", Windows 26.11).
+static LIST_CLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:오전|오후)\s*\d{1,2}\s*[:.;]?\s*\d{2}$").unwrap()
 });
 static DATE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:\d{4}[./년-]\s*\d{1,2}[./월-]\s*\d{1,2}.*|\d{1,2}월\s*\d{1,2}일.*|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day)?[,]?\s.+)$").unwrap()
@@ -861,13 +865,16 @@ pub fn chat_names(lines: Vec<Line>) -> Vec<String> {
         .collect()
 }
 pub fn chat_rows(lines: &[Line]) -> Vec<&Line> {
-    // A right-side time/date marks the name row, not the preview underneath.
+    // A right-side time/date marks the name row, not the preview underneath. The name
+    // sits level with it (Windows 26.10) or up to 0.02 of the list above it (26.11,
+    // where the stamp is between the name and the preview); the preview is below.
     lines
         .iter()
         .filter(|l| {
             l.rect[1] >= 0.12
                 && l.rect[0] >= 0.65
                 && (is_time(&l.text)
+                    || LIST_CLOCK.is_match(l.text.trim())
                     || DATE.is_match(l.text.trim())
                     || matches!(l.text.trim(), "어제" | "Yesterday"))
         })
@@ -877,7 +884,7 @@ pub fn chat_rows(lines: &[Line]) -> Vec<&Line> {
                 .filter(|l| {
                     (0.12..=0.50).contains(&l.rect[0])
                         && right(l.rect) <= stamp.rect[0] + 0.02
-                        && (cy(l.rect) - cy(stamp.rect)).abs() <= 0.013
+                        && (-0.03..=0.013).contains(&(cy(l.rect) - cy(stamp.rect)))
                         && !l.text.trim().is_empty()
                         && !is_time(&l.text)
                 })
@@ -890,6 +897,22 @@ pub fn chat_rows(lines: &[Line]) -> Vec<&Line> {
                 })
         })
         .collect()
+}
+
+/// KakaoTalk marks the self chat's row with a small "나" badge left of the name,
+/// which pushes the name right; OCR reads the badge as one or two glyphs ("0").
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn self_badge(lines: &[Line], name: &Line) -> bool {
+    name.rect[0] >= 0.42
+        && lines.iter().any(|l| {
+            l.rect != name.rect
+                && (1..=2).contains(&l.text.trim().chars().count())
+                && (0.30..0.42).contains(&l.rect[0])
+                && l.rect[2] < 0.06
+                && right(l.rect) <= name.rect[0] + 0.005
+                && name.rect[0] - right(l.rect) <= 0.08
+                && (cy(l.rect) - cy(name.rect)).abs() <= 0.02
+        })
 }
 
 #[cfg(test)]
@@ -914,6 +937,28 @@ mod tests {
         let rows = chat_rows(&lines);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "Fen6meno");
+    }
+
+    #[test]
+    fn chat_rows_read_the_26_11_list_and_its_self_badge() {
+        // Geometry measured on Windows KakaoTalk 26.11 (names and stamps replaced).
+        let lines = vec![
+            line("Room A 59", 0.374, 0.382, 0.162, 0.023),
+            line("preview line one", 0.374, 0.418, 0.366, 0.023),
+            line("2026-12-11", 0.798, 0.402, 0.139, 0.015),
+            line("Room B", 0.373, 0.652, 0.147, 0.023),
+            line("preview line two", 0.375, 0.687, 0.408, 0.024),
+            line("오후 323", 0.829, 0.668, 0.111, 0.020),
+            line("0", 0.371, 0.701 + 0.25, 0.038, 0.029),
+            line("Me", 0.455, 0.706 + 0.25, 0.151, 0.018),
+            line("self preview", 0.373, 0.742 + 0.25, 0.249, 0.018),
+            line("2026-12-05", 0.798, 0.709 + 0.25, 0.142, 0.015),
+        ];
+        let rows = chat_rows(&lines);
+        let names: Vec<_> = rows.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(names, ["Room A 59", "Room B", "Me"]);
+        let badged: Vec<_> = rows.iter().filter(|r| self_badge(&lines, r)).map(|l| l.text.as_str()).collect();
+        assert_eq!(badged, ["Me"]);
     }
 
     #[test]

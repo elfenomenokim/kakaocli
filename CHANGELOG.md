@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-19
+
+### Added
+
+- Windows KakaoTalk 26.11.0.5380 layout: rooms open from the list and the Chats/Friends tabs
+  switch, as on 26.10.
+- `read --chat "나와의 채팅"` (or "나", "me") on Windows opens the self chat by the "나" badge
+  on its Chats row and reads the window that opens; OCR misreads the name itself.
+
+### Fixed
+
+- Windows 26.11 chat list: room names sit slightly above the date, so the list parser found no
+  rooms; a clock read without its colon ("오후 323") also counts as the row's time; a member or
+  unread count joined to the name ("Room 59") is dropped.
+- Windows search took the 채팅/오픈채팅 header, or the self chat's badge alone, for the first result.
+- A room opened for a read is closed even when the read fails, and a just-opened Windows room is
+  given a moment to draw before the capture. A failed list search scrolls the list back to the top.
+- Windows `login` presses 확인 on KakaoTalk's "로그아웃되었습니다" notice before filling the saved
+  credentials, when run with `--activate`. Before, the notice kept the login form from coming to
+  the front and login stopped with "KakaoTalk did not come to the front". `--activate` no longer
+  requires `--confirm-logout`.
+
 ## [0.1.4] - 2026-12-19
 
 ### Added

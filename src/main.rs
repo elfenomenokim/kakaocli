@@ -115,9 +115,9 @@ enum Verb {
         /// Accept a verified prompt that signs out another computer.
         #[arg(long)]
         confirm_logout: bool,
-        /// Bring KakaoTalk to the front before pressing the verified confirmation
-        /// (for an unattended computer nobody is using).
-        #[arg(long, requires = "confirm_logout")]
+        /// Bring KakaoTalk to the front to press its verified sign-in prompts (the
+        /// other-device confirmation, the signed-out notice). Only on a computer nobody is using.
+        #[arg(long)]
         activate: bool,
         /// Time to wait for sign-in or phone approval.
         #[arg(long, default_value_t = 45, value_parser = clap::value_parser!(u64).range(1..=300))]
@@ -253,6 +253,16 @@ static PROFILES: &[Profile] = &[
     Profile {
         platform: "windows",
         version: "26.10.0.5364",
+        input_y: Some(0.885),
+        main: MAIN,
+        login: LOGIN,
+        login_sheets: LOGIN_SHEETS,
+    },
+    // 26.11 keeps 26.10's layout: tabs at the same sidebar fractions and the composer at
+    // the same height (measured on a home desktop, 2026-12-19).
+    Profile {
+        platform: "windows",
+        version: "26.11.0.5380",
         input_y: Some(0.885),
         main: MAIN,
         login: LOGIN,
@@ -947,9 +957,9 @@ fn run() -> Result<()> {
             let mut room_route = None;
             let mut last_note = None;
             let mut first = true;
-            // A room this invocation opened for the read is closed again afterwards;
-            // a window the person already had open is left alone.
-            let mut opened_here: Option<Window> = None;
+            // A room this invocation opened for the read is closed again afterwards, also
+            // when the read fails; a window the person already had open is left alone.
+            let mut opened_here = CloseOnDrop(None);
             loop {
                 let start = Instant::now();
                 let mut phase = BTreeMap::new();
@@ -965,7 +975,11 @@ fn run() -> Result<()> {
                             index::resolve(p, &settings, index_dir, &chat, idle, true)?;
                         // `open_exact` means the room was already open before this run.
                         if route != "open_exact" {
-                            opened_here = Some(window.clone());
+                            opened_here.0 = Some(window.clone());
+                            // Windows 26.11 shows a just-opened room blank for a moment; a
+                            // capture then read no text at all (2026-12-19).
+                            #[cfg(windows)]
+                            std::thread::sleep(Duration::from_millis(600));
                         }
                         resolved = Some(normal(&window.title));
                         room_route = Some((route, source));
@@ -1023,11 +1037,7 @@ fn run() -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_secs(interval));
             }
-            if let Some(window) = opened_here {
-                // Best effort: a read that succeeded is not turned into a failure by
-                // a window that KakaoTalk already closed or refused to close.
-                let _ = native::close_window(&window);
-            }
+            drop(opened_here);
         }
         Verb::Send {
             chat,
@@ -1103,6 +1113,17 @@ fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Closes the room a read opened when the read ends, however it ends. Best effort: a
+/// read is not turned into a failure by a window KakaoTalk already closed.
+struct CloseOnDrop(Option<Window>);
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(window) = self.0.take() {
+            let _ = native::close_window(&window);
+        }
+    }
 }
 
 /// Add a room name once, comparing the folded form.

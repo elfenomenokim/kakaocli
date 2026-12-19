@@ -333,7 +333,12 @@ fn login_paste(ax: &CFType, win: &CFType, pid: i32, field: &CFType, text: &str) 
     result
 }
 
-pub fn login_fill(window: &Window, creds: &crate::keys::KakaoCredentials, idle: u64) -> Result<()> {
+pub fn login_fill(
+    window: &Window,
+    creds: &crate::keys::KakaoCredentials,
+    idle: u64,
+    _activate: bool,
+) -> Result<()> {
     navigation_guard(idle)?;
     let ax = app_ax(window)?;
     let win = matching_window(&ax, window).context("KakaoTalk login window not found")?;

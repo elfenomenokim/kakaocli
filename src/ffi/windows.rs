@@ -1129,12 +1129,25 @@ fn list_pane(lines: &[Line]) -> Option<Pane> {
     }
     None
 }
+/// A chat row's member or unread count that OCR joined to the name ("데이타방 59").
+fn without_count(name: &str) -> String {
+    match name.rsplit_once(' ') {
+        Some((head, tail))
+            if !head.trim().is_empty()
+                && (1..=4).contains(&tail.len())
+                && tail.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            head.trim_end().to_owned()
+        }
+        _ => name.to_owned(),
+    }
+}
 fn list_rows(lines: Vec<Line>, pane: Pane) -> Vec<Line> {
     if pane == Pane::Chat {
         return ocr::chat_rows(&lines)
             .into_iter()
             .map(|l| Line {
-                text: normal(&l.text),
+                text: without_count(&normal(&l.text)),
                 rect: l.rect,
                 score: l.score,
             })
@@ -1155,8 +1168,55 @@ fn list_rows(lines: Vec<Line>, pane: Pane) -> Vec<Line> {
         })
         .collect()
 }
-pub fn login_fill(window: &Window, creds: &crate::keys::KakaoCredentials, idle: u64) -> Result<()> {
+/// KakaoTalk's "로그아웃되었습니다" notice (an untitled window of the same process that
+/// sits over the login form) and the center of its single 확인 button.
+fn signed_out_notice(form: &Window) -> Option<(Window, [f64; 2])> {
+    login_windows()
+        .ok()?
+        .into_iter()
+        .filter(|w| w.pid == form.pid && w.id != form.id && w.title.trim().is_empty())
+        .find_map(|w| {
+            let lines = ocr(&capture(&w).ok()?).ok()?;
+            let compact: String = lines
+                .iter()
+                .flat_map(|l| l.text.chars())
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if !compact.contains("로그아웃되었습니다") {
+                return None;
+            }
+            let mut buttons = lines
+                .iter()
+                .filter(|l| matches!(l.text.trim(), "확인" | "OK"));
+            let button = buttons.next()?;
+            if buttons.next().is_some() {
+                return None;
+            }
+            let xy = [
+                f64::from(button.rect[0] + button.rect[2] / 2.0),
+                f64::from(button.rect[1] + button.rect[3] / 2.0),
+            ];
+            Some((w, xy))
+        })
+}
+
+pub fn login_fill(
+    window: &Window,
+    creds: &crate::keys::KakaoCredentials,
+    idle: u64,
+    activate: bool,
+) -> Result<()> {
     let _dpi = Dpi::aware();
+    // The notice is modal over the form: the form cannot come to the front until it is
+    // dismissed (2026-12-19, etk-desktop: "KakaoTalk did not come to the front").
+    if let Some((notice, xy)) = signed_out_notice(window) {
+        ensure!(
+            activate,
+            "KakaoTalk shows its signed-out notice; press 확인 there, or run login --activate on a PC nobody is using"
+        );
+        click_window(&notice, xy, 0, 1)?;
+        std::thread::sleep(Duration::from_millis(400));
+    }
     let _front = focus_main(window, idle)?;
     let h = checked_window(window)?;
     struct Fields {
@@ -1572,6 +1632,11 @@ pub fn open_via_search(main: &Window, p: &Profile, name: &str) -> Result<Window>
         bail!("the search result did not open the room")
     })();
     let _ = set_control_text(field, "");
+    if result.is_err() {
+        // The full list comes back a moment after the search is cleared; a capture taken
+        // before that still shows search results (26.11), outside the list control.
+        std::thread::sleep(Duration::from_millis(600));
+    }
     if std::env::var_os("KAKAOCLI_DEBUG").is_some()
         && let Err(e) = &result
     {
@@ -1588,12 +1653,33 @@ pub fn open_via_search(main: &Window, p: &Profile, name: &str) -> Result<Window>
 }
 /// The topmost text in the result list, below the 채팅/오픈채팅 header.
 fn first_search_result(lines: Vec<Line>) -> String {
-    lines
+    // 26.11 keeps the 채팅/오픈채팅 header above the results (y 0.09, results from 0.17),
+    // so the header labels themselves are not results.
+    let header = |text: &str| {
+        let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        matches!(
+            text.trim_end_matches(['v', 'V', '▾', '▼']),
+            "채팅" | "오픈채팅" | "Chats" | "OpenChat" | "OpenChats"
+        )
+    };
+    let mut candidates: Vec<_> = lines
         .into_iter()
-        .filter(|l| l.rect[1] >= 0.085 && (0.25..0.60).contains(&l.rect[0]) && !l.text.trim().is_empty())
-        .min_by(|a, b| a.rect[1].total_cmp(&b.rect[1]))
-        .map(|l| l.text)
-        .unwrap_or_default()
+        .filter(|l| {
+            l.rect[1] >= 0.085
+                && (0.25..0.60).contains(&l.rect[0])
+                && !l.text.trim().is_empty()
+                && !header(&l.text)
+        })
+        .collect();
+    let cy = |l: &Line| l.rect[1] + l.rect[3] / 2.0;
+    let Some(top) = candidates.iter().map(cy).min_by(f32::total_cmp) else {
+        return String::new();
+    };
+    // The first row's pieces, left to right: the self chat's row starts with its badge
+    // ("0") and the name follows on the same row.
+    candidates.retain(|l| (cy(l) - top).abs() <= 0.015);
+    candidates.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
+    candidates.into_iter().map(|l| l.text).collect::<Vec<_>>().join(" ")
 }
 /// Whether the first result is the wanted room rather than a longer name containing it.
 ///
@@ -1656,10 +1742,66 @@ fn find_row_by_scrolling(main: &Window, pane: Pane, wanted: &str, name: &str) ->
         }
         scroll_list(main, -3)?;
     }
+    // Leave the person's list at the top, where the search started.
+    let _ = scroll_list(main, 60);
     bail!(
         "no chat row matches {}; check the name or refresh the index with `kakaocli index --refresh`",
         crate::visible_text(name)
     )
+}
+
+/// Open the self chat (나와의 채팅) from the Chats list by its "나" badge. OCR misreads
+/// the name ("Fen6meno"), so the row is found by the badge and the room is the one
+/// window that appears after the click; its real title comes from Windows.
+fn open_self_row(main: &Window, p: &Profile) -> Result<Window> {
+    const SELF_CHAT_PAGES: usize = 40;
+    let _dpi = Dpi::aware();
+    let initial = ocr(&capture(main)?)?;
+    let current = list_pane(&initial).context("select the KakaoTalk Chats or Friends tab")?;
+    if current != Pane::Chat {
+        switch_pane(main, current, Pane::Chat)?;
+    }
+    let before: Vec<usize> = windows()?.into_iter().map(|w| w.id).collect();
+    scroll_list(main, 60)?;
+    let opened = (|| {
+        for _ in 0..SELF_CHAT_PAGES {
+            let lines = ocr(&capture(main)?)?;
+            let mut mine = list_rows(lines.clone(), Pane::Chat)
+                .into_iter()
+                .filter(|row| ocr::self_badge(&lines, row));
+            if let Some(row) = mine.next() {
+                ensure!(
+                    mine.next().is_none(),
+                    "more than one chat row shows the self badge; open the self chat manually"
+                );
+                let (list, point) = row_target(main, &row)?;
+                let container = unsafe { GetParent(list) }.ok();
+                for control in std::iter::once(list).chain(container) {
+                    if post_click(control, point, 2).is_err() {
+                        continue;
+                    }
+                    for _ in 0..30 {
+                        let mut fresh = windows()?
+                            .into_iter()
+                            .filter(|w| crate::is_room(p, &w.title) && !before.contains(&w.id));
+                        if let Some(room) = fresh.next() {
+                            ensure!(
+                                fresh.next().is_none(),
+                                "several rooms opened at once; nothing was read"
+                            );
+                            return Ok(room);
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                bail!("KakaoTalk did not open the self chat");
+            }
+            scroll_list(main, -3)?;
+        }
+        bail!("no chat row shows KakaoTalk's self badge")
+    })();
+    let _ = scroll_list(main, 60);
+    opened
 }
 fn switch_pane(main: &Window, from: Pane, to: Pane) -> Result<Vec<Line>> {
     if from != to {
@@ -1684,12 +1826,12 @@ pub fn list_index(main: &Window, p: &Profile, _idle: u64) -> Result<(Vec<Room>, 
         return Ok((Vec::new(), Vec::new()));
     };
     let mut views = vec![current];
-    let mut rooms: Vec<_> = list_rows(lines, current)
+    let mut rooms: Vec<_> = list_rows(lines.clone(), current)
         .into_iter()
         .map(|l| Room {
+            me: current == Pane::Chat && ocr::self_badge(&lines, &l),
             name: normal(&l.text),
             pane: current,
-            me: false,
         })
         .collect();
     if p.input_y.is_some() {
@@ -1700,10 +1842,10 @@ pub fn list_index(main: &Window, p: &Profile, _idle: u64) -> Result<(Vec<Room>, 
         };
         // Posted tab clicks need no focus; the foreground route is the fallback inside.
         let lines = switch_pane(main, current, other)?;
-        rooms.extend(list_rows(lines, other).into_iter().map(|l| Room {
+        rooms.extend(list_rows(lines.clone(), other).into_iter().map(|l| Room {
+            me: other == Pane::Chat && ocr::self_badge(&lines, &l),
             name: normal(&l.text),
             pane: other,
-            me: false,
         }));
         views.push(other);
         switch_pane(main, other, current)?;
@@ -1715,6 +1857,9 @@ pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Res
         p.input_y.is_some(),
         "opening rooms needs a verified Windows KakaoTalk layout"
     );
+    if target.me {
+        return open_self_row(main, p);
+    }
     if let Ok(open) = open_via_search(main, p, &target.name) {
         return Ok(open);
     }

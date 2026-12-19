@@ -213,7 +213,7 @@ pub fn run(
                     let Some((form, (creds, _))) = state.form.as_ref().zip(store.kakao()) else {
                         return Ok(state.json());
                     };
-                    native::login_fill(form, &creds, idle)?;
+                    native::login_fill(form, &creds, idle, activate)?;
                     submitted = true;
                 }
                 "other_device_confirmation_required" if !confirm_logout => return Ok(state.json()),

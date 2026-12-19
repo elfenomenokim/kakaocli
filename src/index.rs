@@ -416,13 +416,25 @@ fn open_self(
 ) -> Result<(Window, &'static str, &'static str)> {
     let mut index = match index {
         Some(state) if state.me().is_some() => state,
+        // Windows reads its list by OCR one page at a time, so the self chat is rarely on
+        // the indexed page; the native side pages through the list for its badge.
+        Some(state) if cfg!(windows) => state,
+        None if cfg!(windows) => Index::default(),
         _ => refresh(dir, p, settings, idle)?,
     };
-    let me = index.me().cloned().context(
-        "KakaoTalk's Chats list shows no 나와의 채팅 (self chat); open it once in KakaoTalk and retry",
-    )?;
+    let me = match index.me().cloned() {
+        Some(me) => me,
+        None if cfg!(windows) => Room {
+            name: String::new(),
+            pane: Pane::Chat,
+            me: true,
+        },
+        None => bail!(
+            "KakaoTalk's Chats list shows no 나와의 채팅 (self chat); open it once in KakaoTalk and retry"
+        ),
+    };
     let windows = native::windows()?;
-    if windows.iter().any(|w| exact_room(p, &me.name, w, true)) {
+    if !me.name.is_empty() && windows.iter().any(|w| exact_room(p, &me.name, w, true)) {
         let _ = index.mark_recent(dir, &me.name);
         return Ok((
             crate::read_target(p, settings, &me.name, windows)?,
@@ -437,7 +449,9 @@ fn open_self(
             .find(|w| p.main.contains(&w.title.as_str()))
             .context("KakaoTalk main window is not open")?;
         let opened = native::open_indexed(main, p, &me, idle)?;
-        let _ = index.mark_recent(dir, &me.name);
+        if !me.name.is_empty() {
+            let _ = index.mark_recent(dir, &me.name);
+        }
         Ok((opened, "self_chat", "self"))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
