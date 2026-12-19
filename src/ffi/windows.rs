@@ -606,6 +606,55 @@ pub fn ocr(frame: &RgbImage) -> Result<Vec<Line>> {
     }
     Ok(out)
 }
+/// OCR one part of a window, given in window fractions [left, top, right, bottom]; the
+/// lines come back in whole-window fractions. A smaller image reads several times faster.
+fn ocr_region(frame: &RgbImage, part: [f32; 4]) -> Result<Vec<Line>> {
+    let (w, h) = (frame.width() as f32, frame.height() as f32);
+    let x0 = (part[0] * w).max(0.0) as u32;
+    let y0 = (part[1] * h).max(0.0) as u32;
+    let x1 = ((part[2] * w) as u32).min(frame.width());
+    let y1 = ((part[3] * h) as u32).min(frame.height());
+    ensure!(x1 > x0 + 10 && y1 > y0 + 10, "the KakaoTalk window is too small to read");
+    let crop = image::imageops::crop_imm(frame, x0, y0, x1 - x0, y1 - y0).to_image();
+    let (fx, fy) = ((x1 - x0) as f32 / w, (y1 - y0) as f32 / h);
+    let (ox, oy) = (x0 as f32 / w, y0 as f32 / h);
+    Ok(ocr(&crop)?
+        .into_iter()
+        .map(|mut l| {
+            l.rect = [ox + l.rect[0] * fx, oy + l.rect[1] * fy, l.rect[2] * fx, l.rect[3] * fy];
+            l
+        })
+        .collect())
+}
+/// Wait until a room this run opened shows its conversation. 26.11 shows the new window
+/// blank for a moment, and a capture then read no text at all (2026-12-19). Two painted
+/// captures in a row end the wait; an empty room ends it at the limit.
+pub fn wait_drawn(w: &Window) {
+    let started = std::time::Instant::now();
+    let mut painted = 0;
+    while painted < 2 && started.elapsed() < Duration::from_millis(1200) {
+        painted = if capture(w).is_ok_and(|frame| !blank(&frame)) { painted + 1 } else { 0 };
+        if painted < 2 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    crate::timing::lap("draw_wait", started);
+}
+/// Whether the middle of a capture is one flat color, as before KakaoTalk paints a room.
+fn blank(frame: &RgbImage) -> bool {
+    let (w, h) = frame.dimensions();
+    let mut counts = std::collections::HashMap::new();
+    let mut total = 0u32;
+    for y in (h / 10..h * 4 / 5).step_by(3) {
+        for x in (0..w).step_by(3) {
+            let [r, g, b] = frame.get_pixel(x, y).0;
+            *counts.entry([r >> 3, g >> 3, b >> 3]).or_insert(0u32) += 1;
+            total += 1;
+        }
+    }
+    let top = counts.values().max().copied().unwrap_or(0);
+    total == 0 || u64::from(top) * 1000 >= u64::from(total) * 997
+}
 pub fn doctor() -> Map<String, Value> {
     let (screen, idle) = idle_state()
         .map(|(s, i)| (Some(s), Some(i)))
@@ -1596,6 +1645,14 @@ fn set_control_text(h: HWND, text: &str) -> Result<()> {
 /// KakaoTalk brings the new room to the front; the person's window is put back at once. A field
 /// that already holds the person's text is left alone, and the text is cleared afterwards.
 pub fn open_via_search(main: &Window, p: &Profile, name: &str) -> Result<Window> {
+    search_and_open(main, p, name, false)
+}
+/// The window part that holds the search field's first result row (26.10/26.11: header at
+/// y 0.09, first result from 0.17).
+const FIRST_RESULT: [f32; 4] = [0.2, 0.06, 1.0, 0.34];
+/// Open a room through the search; `self_chat` also requires the first result row to carry
+/// the self chat's "나" badge, so a friend or room with the same name is never opened instead.
+fn search_and_open(main: &Window, p: &Profile, name: &str, self_chat: bool) -> Result<Window> {
     let _dpi = Dpi::aware();
     let field = list_search_field(main).context("no KakaoTalk search field is available")?;
     ensure!(
@@ -1605,25 +1662,37 @@ pub fn open_via_search(main: &Window, p: &Profile, name: &str) -> Result<Window>
     let person = foreground_window();
     let before: Vec<_> = windows()?.iter().map(|w| w.id).collect();
     let result = (|| -> Result<Window> {
+        let typed = std::time::Instant::now();
         set_control_text(field, name)?;
         let wanted = crate::fold(name);
         let mut first = String::new();
-        for _ in 0..5 {
-            std::thread::sleep(Duration::from_millis(250));
-            first = first_search_result(ocr(&capture(main)?)?);
+        let mut lines = Vec::new();
+        // Only the first result row is read (a crop reads in a fraction of the whole
+        // window's time), as soon as KakaoTalk has filtered the list.
+        while typed.elapsed() < Duration::from_millis(3000) {
+            std::thread::sleep(Duration::from_millis(100));
+            lines = ocr_region(&capture(main)?, FIRST_RESULT)?;
+            first = first_search_result(lines.clone());
             if search_result_is(&first, &wanted) {
                 break;
             }
         }
+        crate::timing::lap("search_result", typed);
         ensure!(
             search_result_is(&first, &wanted),
             "the first search result is {first:?}"
         );
+        ensure!(
+            !self_chat || first_result_row(&lines).iter().any(|piece| ocr::self_badge(&lines, piece)),
+            "the first search result is not the self chat"
+        );
+        let entered = std::time::Instant::now();
         for (message, lparam) in [(WM_KEYDOWN, 0x1c_0001), (WM_KEYUP, 0xc01c_0001)] {
             unsafe { PostMessageW(Some(field), message, WPARAM(VK_RETURN.0 as usize), LPARAM(lparam))? };
             std::thread::sleep(Duration::from_millis(50));
         }
         if let Some(open) = wait_for_room(p, name, 24) {
+            crate::timing::lap("room_open", entered);
             return Ok(open);
         }
         for other in windows()?.iter().filter(|w| crate::is_room(p, &w.title) && !before.contains(&w.id)) {
@@ -1653,6 +1722,10 @@ pub fn open_via_search(main: &Window, p: &Profile, name: &str) -> Result<Window>
 }
 /// The topmost text in the result list, below the 채팅/오픈채팅 header.
 fn first_search_result(lines: Vec<Line>) -> String {
+    first_result_row(&lines).into_iter().map(|l| l.text).collect::<Vec<_>>().join(" ")
+}
+/// The pieces of the topmost result row, left to right.
+fn first_result_row(lines: &[Line]) -> Vec<Line> {
     // 26.11 keeps the 채팅/오픈채팅 header above the results (y 0.09, results from 0.17),
     // so the header labels themselves are not results.
     let header = |text: &str| {
@@ -1662,24 +1735,27 @@ fn first_search_result(lines: Vec<Line>) -> String {
             "채팅" | "오픈채팅" | "Chats" | "OpenChat" | "OpenChats"
         )
     };
+    let cy = |l: &Line| l.rect[1] + l.rect[3] / 2.0;
+    // The whole header row goes, also a label OCR misread ("오픈치1팅" next to "채팅v").
+    let header_rows: Vec<f32> = lines.iter().filter(|l| header(&l.text)).map(cy).collect();
     let mut candidates: Vec<_> = lines
-        .into_iter()
+        .iter()
         .filter(|l| {
             l.rect[1] >= 0.085
                 && (0.25..0.60).contains(&l.rect[0])
                 && !l.text.trim().is_empty()
-                && !header(&l.text)
+                && !header_rows.iter().any(|y| (cy(l) - y).abs() <= 0.012)
         })
+        .cloned()
         .collect();
-    let cy = |l: &Line| l.rect[1] + l.rect[3] / 2.0;
     let Some(top) = candidates.iter().map(cy).min_by(f32::total_cmp) else {
-        return String::new();
+        return Vec::new();
     };
     // The first row's pieces, left to right: the self chat's row starts with its badge
     // ("0") and the name follows on the same row.
     candidates.retain(|l| (cy(l) - top).abs() <= 0.015);
     candidates.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
-    candidates.into_iter().map(|l| l.text).collect::<Vec<_>>().join(" ")
+    candidates
 }
 /// Whether the first result is the wanted room rather than a longer name containing it.
 ///
@@ -1756,6 +1832,7 @@ fn find_row_by_scrolling(main: &Window, pane: Pane, wanted: &str, name: &str) ->
 fn open_self_row(main: &Window, p: &Profile) -> Result<Window> {
     const SELF_CHAT_PAGES: usize = 40;
     let _dpi = Dpi::aware();
+    let started = std::time::Instant::now();
     let initial = ocr(&capture(main)?)?;
     let current = list_pane(&initial).context("select the KakaoTalk Chats or Friends tab")?;
     if current != Pane::Chat {
@@ -1770,6 +1847,8 @@ fn open_self_row(main: &Window, p: &Profile) -> Result<Window> {
                 .into_iter()
                 .filter(|row| ocr::self_badge(&lines, row));
             if let Some(row) = mine.next() {
+                crate::timing::lap("self_find", started);
+                let clicked = std::time::Instant::now();
                 ensure!(
                     mine.next().is_none(),
                     "more than one chat row shows the self badge; open the self chat manually"
@@ -1789,6 +1868,7 @@ fn open_self_row(main: &Window, p: &Profile) -> Result<Window> {
                                 fresh.next().is_none(),
                                 "several rooms opened at once; nothing was read"
                             );
+                            crate::timing::lap("room_open", clicked);
                             return Ok(room);
                         }
                         std::thread::sleep(Duration::from_millis(100));
@@ -1858,6 +1938,13 @@ pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Res
         "opening rooms needs a verified Windows KakaoTalk layout"
     );
     if target.me {
+        // The title remembered from the last open finds the row by search at once; the
+        // badge check keeps a friend or room with the same name out.
+        if !target.name.is_empty()
+            && let Ok(open) = search_and_open(main, p, &target.name, true)
+        {
+            return Ok(open);
+        }
         return open_self_row(main, p);
     }
     if let Ok(open) = open_via_search(main, p, &target.name) {
@@ -2125,6 +2212,14 @@ pub fn account(_main_titles: &[&str], _idle: u64) -> Option<AccountDetails> {
 
 /// A KakaoTalk sign-in screen is open: the process shows a visible password field.
 /// The login sheet has no stable window title, so the secure edit is the evidence.
+/// Whether a KakaoTalk main window shows its chat list (the signed-in view) and no
+/// sign-in form is open: then nothing needs to be read off the screen to know it.
+pub fn chat_list_shown(main: &Window) -> bool {
+    // The search Edit itself stays hidden until it is used (26.11); its list is shown.
+    list_search_field(main).is_some()
+        && list_view(main).is_ok_and(|(list, _)| unsafe { IsWindowVisible(list) }.as_bool())
+        && !login_required()
+}
 pub fn login_required() -> bool {
     unsafe extern "system" fn visit(child: HWND, ptr: LPARAM) -> BOOL {
         if unsafe { IsWindowVisible(child) }.as_bool() {

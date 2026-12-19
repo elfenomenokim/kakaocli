@@ -96,6 +96,31 @@ impl Index {
         let query = crate::fold(query);
         self.rooms.iter().any(|r| crate::fold(&r.name) == query)
     }
+    /// Record the self chat's real window title, so the next read finds it by search
+    /// instead of paging the whole Chats list for its badge (Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn remember_me(&mut self, dir: &Path, name: &str) -> Result<()> {
+        let name = normal(name);
+        if name.is_empty() || self.me().is_some_and(|me| normal(&me.name) == name) {
+            return Ok(());
+        }
+        for room in &mut self.rooms {
+            room.me = false;
+        }
+        match self
+            .rooms
+            .iter_mut()
+            .find(|r| r.pane == Pane::Chat && normal(&r.name) == name)
+        {
+            Some(room) => room.me = true,
+            None => self.rooms.push(Room {
+                name,
+                pane: Pane::Chat,
+                me: true,
+            }),
+        }
+        self.write(dir)
+    }
     fn mark_recent(&mut self, dir: &Path, name: &str) -> Result<()> {
         if !self.rooms.iter().any(|r| normal(&r.name) == normal(name)) {
             self.rooms.push(Room {
@@ -147,6 +172,14 @@ pub fn refresh(dir: &Path, p: &Profile, settings: &Settings, idle: u64) -> Resul
         let _ = (main, settings, idle);
     }
     let previous = Index::read(dir).unwrap_or(None).unwrap_or_default();
+    // Windows sees one page of the Chats list; the self chat found on an earlier read
+    // stays known when it is not on that page.
+    if cfg!(windows)
+        && !rooms.iter().any(|r| r.me)
+        && let Some(me) = previous.me().cloned()
+    {
+        rooms.push(me);
+    }
     // A locked/busy desktop can expose only one pane. Retain the prior other pane.
     rooms.extend(
         previous
@@ -414,6 +447,7 @@ fn open_self(
     index: Option<Index>,
     idle: u64,
 ) -> Result<(Window, &'static str, &'static str)> {
+    let stored = index.is_some();
     let mut index = match index {
         Some(state) if state.me().is_some() => state,
         // Windows reads its list by OCR one page at a time, so the self chat is rarely on
@@ -449,6 +483,9 @@ fn open_self(
             .find(|w| p.main.contains(&w.title.as_str()))
             .context("KakaoTalk main window is not open")?;
         let opened = native::open_indexed(main, p, &me, idle)?;
+        if cfg!(windows) && stored {
+            let _ = index.remember_me(dir, &opened.title);
+        }
         if !me.name.is_empty() {
             let _ = index.mark_recent(dir, &me.name);
         }

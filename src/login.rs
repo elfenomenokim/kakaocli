@@ -163,6 +163,15 @@ pub fn continue_if_needed(p: &Profile, store: &crate::keys::Store, idle: u64) ->
         {
             return Ok(());
         }
+        // Reading the main window by OCR took 0.6 s on every read; a visible chat list
+        // with no password field already shows a signed-in app.
+        #[cfg(windows)]
+        if windows
+            .iter()
+            .any(|w| p.main.contains(&w.title.as_str()) && native::chat_list_shown(w))
+        {
+            return Ok(());
+        }
         let state = probe(p);
         if matches!(
             state.name,

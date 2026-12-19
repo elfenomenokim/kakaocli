@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-19
+
+### Changed
+
+- Windows reads locally first: RapidOCR, then Gemini only for a frame RapidOCR reads weakly,
+  then Windows OCR. A read of a named room took 1.4-1.8 s inside the CLI instead of 3.5-5.3 s.
+- `timing_ms` also shows the room lookup's steps (`login_check`, `search_result`, `room_open`,
+  `draw_wait`, `self_find`).
+
+### Fixed
+
+- Windows `read --chat "나와의 채팅"` remembers the self chat's window title after the first open
+  and then opens it through the search, only when the first result carries the "나" badge
+  (1.4 s instead of 18-22 s paging the Chats list). A later `index --refresh` keeps it.
+- Windows reads no longer OCR the main window to check sign-in when its chat list is shown and no
+  password field is open (0.6 s on every read).
+- Windows search reads only the first result row and checks it every 0.1 s (0.5 s instead of
+  1.6 s); a misread 오픈채팅 header is no longer taken for the result.
+- A just-opened Windows room is captured as soon as it is painted instead of after a fixed 0.6 s.
+
 ## [0.1.5] - 2026-12-19
 
 ### Added

@@ -36,6 +36,7 @@ mod native;
 mod ocr;
 mod provider;
 mod setup;
+mod timing;
 #[cfg_attr(
     not(any(
         all(target_os = "macos", target_arch = "aarch64"),
@@ -758,7 +759,9 @@ fn run() -> Result<()> {
     };
     let p = profile(version.as_deref());
     if adb.is_none() && matches!(cli.verb, Verb::Read { .. } | Verb::Send { .. }) {
+        let t = Instant::now();
         login::continue_if_needed(p, &store, idle)?;
+        timing::lap("login_check", t);
     }
     match cli.verb {
         Verb::Status { refresh_account } => {
@@ -979,13 +982,14 @@ fn run() -> Result<()> {
                             // Windows 26.11 shows a just-opened room blank for a moment; a
                             // capture then read no text at all (2026-12-19).
                             #[cfg(windows)]
-                            std::thread::sleep(Duration::from_millis(600));
+                            native::wait_drawn(&window);
                         }
                         resolved = Some(normal(&window.title));
                         room_route = Some((route, source));
                         window
                     };
                     phase.insert("locate", start.elapsed().as_millis());
+                    phase.extend(timing::take());
                     let capture_start = Instant::now();
                     let frame = native::capture(&target)?;
                     phase.insert("capture", capture_start.elapsed().as_millis());

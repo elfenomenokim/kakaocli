@@ -70,12 +70,12 @@ Details: [Privacy](#privacy), [Limits](#limits), [SECURITY.md](SECURITY.md).
 
 ## Install
 
-Pick one. Releases are on the [v0.1.5 page](../../releases/tag/v0.1.5); checksums for every file are in `SHA256SUMS.txt` there.
+Pick one. Releases are on the [v0.1.6 page](../../releases/tag/v0.1.6); checksums for every file are in `SHA256SUMS.txt` there.
 
 | You use | Install |
 |---|---|
-| **macOS** (Apple silicon or Intel, one universal binary) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.5/kakaocli-0.1.5-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
-| **Windows x64** | Download [kakaocli-0.1.5-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.5/kakaocli-0.1.5-windows-x64.zip) and unzip to `%LOCALAPPDATA%\kakaocli\`. It carries the official Microsoft ONNX Runtime DLLs for local OCR. |
+| **macOS** (Apple silicon or Intel, one universal binary) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.6/kakaocli-0.1.6-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
+| **Windows x64** | Download [kakaocli-0.1.6-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.6/kakaocli-0.1.6-windows-x64.zip) and unzip to `%LOCALAPPDATA%\kakaocli\`. It carries the official Microsoft ONNX Runtime DLLs for local OCR. |
 | **Any OS with Rust** (Android path on Linux) | `cargo install kakaocli` (Rust 1.89+). On Windows prefer the zip: it bundles the DLLs RapidOCR needs. |
 | **From source** | `cargo build --release --locked`. Windows also needs the MSVC C++ build tools and `onnxruntime.dll` + `onnxruntime_providers_shared.dll` from the [Microsoft.ML.OnnxRuntime 1.26.0 NuGet package](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.26.0) (package SHA-256 `50cc3772668f04b8373ad65a36793f94699bc4e818f6e691fc68f1578c38ce42`) beside the exe; include the package license if you redistribute them. |
 
@@ -159,7 +159,7 @@ Every command takes `--json` (or `--format json|jsonl`), `--android [--serial SE
 
 **Finding the right room.** `--chat` is matched exactly first, then by prefix, substring and Korean initial consonants (초성) against the local index. If several rooms tie and you configured Jev or Gemini Decision, it asks that helper to pick (anonymous features only); otherwise it stops with the candidates. On a desktop, a room that is not open is opened from the Chats or Friends list by its indexed name.
 
-**How it reads.** Android: the UI tree first (screenshot OCR only as a fallback). Desktop: one window capture, then on-device OCR — Apple Vision then RapidOCR on macOS, RapidOCR then Windows.Media.Ocr on Windows (Gemini first only if you set a key). Sender names, times and date dividers are separated from message text.
+**How it reads.** Android: the UI tree first (screenshot OCR only as a fallback). Desktop: one window capture, then on-device OCR — Apple Vision then RapidOCR on macOS, RapidOCR then Windows.Media.Ocr on Windows. With a Gemini key, Gemini reads only the frames the first local engine reads weakly. Sender names, times and date dividers are separated from message text.
 
 ## How it works
 

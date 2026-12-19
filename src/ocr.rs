@@ -660,10 +660,15 @@ fn backends(settings: &Settings) -> Vec<Backend> {
     if cfg!(target_os = "macos") {
         result.push(Backend::Native);
     }
+    // Windows reads locally first: RapidOCR took 0.7-1.1 s against Gemini's 1.1-1.9 s and
+    // matched it on clean frames (2026-12-19); Gemini reads only the frames it finds weak.
+    if cfg!(windows) && rapidocr::available(settings) {
+        result.push(Backend::Rapid);
+    }
     if provider::gemini_ocr_available(settings) {
         result.push(Backend::Gemini);
     }
-    if rapidocr::available(settings) {
+    if !cfg!(windows) && rapidocr::available(settings) {
         result.push(Backend::Rapid);
     }
     if cfg!(windows) {
@@ -746,11 +751,18 @@ pub fn read(
     }
     let mut note = None;
     let mut native_fallback = Vec::new();
+    // A weak local read, kept for when no later backend reads the frame.
+    let mut weak_rapid = Vec::new();
     let mut selected = None;
     for backend in backends(settings) {
         let started = Instant::now();
         match backend {
             Backend::Native => {
+                if !weak_rapid.is_empty() {
+                    // Windows OCR splits bubbles and misreads more than a weak RapidOCR read.
+                    selected = Some((std::mem::take(&mut weak_rapid), Backend::Rapid.name()));
+                    break;
+                }
                 let lines = native_lines(&pixels, settings.native_ocr_timeout_ms);
                 timings.insert("native_ocr", started.elapsed().as_millis());
                 let Some(lines) = lines else {
@@ -793,6 +805,10 @@ pub fn read(
                     let strong = lines.len() >= 3
                         && lines.iter().all(|l| l.score.is_some_and(|s| s >= 0.62));
                     let rows = parse(lines);
+                    if cfg!(windows) && !strong {
+                        weak_rapid = rows;
+                        continue;
+                    }
                     if !rows.is_empty() && (strong || rows.len() > native_fallback.len()) {
                         selected = Some((rows, backend.name()));
                         break;
@@ -801,7 +817,11 @@ pub fn read(
             }
         }
     }
-    let (rows, backend) = selected.unwrap_or((native_fallback, native::OCR_NAME));
+    let (rows, backend) = selected.unwrap_or(if weak_rapid.is_empty() {
+        (native_fallback, native::OCR_NAME)
+    } else {
+        (weak_rapid, Backend::Rapid.name())
+    });
     if rows.is_empty() && note.is_some() {
         return Ok((Vec::new(), "none", note));
     }

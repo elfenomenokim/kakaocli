@@ -69,12 +69,12 @@ AI 에이전트가 내 대화를 읽을 수 있습니다. 비밀번호를 누구
 
 ## 설치
 
-하나만 고르세요. 릴리스는 [v0.1.5 페이지](../../releases/tag/v0.1.5)에 있고, 모든 파일의 체크섬은 거기 `SHA256SUMS.txt`에 있습니다.
+하나만 고르세요. 릴리스는 [v0.1.6 페이지](../../releases/tag/v0.1.6)에 있고, 모든 파일의 체크섬은 거기 `SHA256SUMS.txt`에 있습니다.
 
 | 쓰는 환경 | 설치 |
 |---|---|
-| **macOS** (Apple silicon·Intel 공용 universal 바이너리 하나) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.5/kakaocli-0.1.5-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
-| **Windows x64** | [kakaocli-0.1.5-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.5/kakaocli-0.1.5-windows-x64.zip)을 받아 `%LOCALAPPDATA%\kakaocli\`에 풉니다. 로컬 OCR용 공식 Microsoft ONNX Runtime DLL이 들어 있습니다. |
+| **macOS** (Apple silicon·Intel 공용 universal 바이너리 하나) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.6/kakaocli-0.1.6-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
+| **Windows x64** | [kakaocli-0.1.6-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.6/kakaocli-0.1.6-windows-x64.zip)을 받아 `%LOCALAPPDATA%\kakaocli\`에 풉니다. 로컬 OCR용 공식 Microsoft ONNX Runtime DLL이 들어 있습니다. |
 | **Rust가 있는 모든 OS** (Linux에서는 안드로이드 경로) | `cargo install kakaocli` (Rust 1.89+). Windows는 RapidOCR에 필요한 DLL이 들어 있는 zip을 권장합니다. |
 | **소스에서 빌드** | `cargo build --release --locked`. Windows는 MSVC C++ 빌드 도구와, exe 옆에 둘 [Microsoft.ML.OnnxRuntime 1.26.0 NuGet 패키지](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.26.0)의 `onnxruntime.dll`, `onnxruntime_providers_shared.dll`도 필요합니다(패키지 SHA-256 `50cc3772668f04b8373ad65a36793f94699bc4e818f6e691fc68f1578c38ce42`). 재배포할 때는 패키지 라이선스를 함께 넣으세요. |
 
@@ -158,7 +158,7 @@ kakaocli send --chat "Example chat" --text "Hello" --dry-run
 
 **대화방 찾기.** `--chat`은 먼저 이름이 정확히 같은 방을 찾고, 다음으로 로컬 목록에서 앞부분, 일부 글자, 초성으로 찾습니다. 점수가 같은 방이 여럿이고 Jev나 Gemini Decision을 설정했다면 그쪽에 고르게 하고(익명 특징만 전달), 아니면 후보를 보여 주며 멈춥니다. PC에서 열려 있지 않은 방은 저장된 이름으로 채팅·친구 목록에서 열어 줍니다.
 
-**읽는 방법.** 안드로이드: 먼저 화면 구조(UI 트리)를 읽고, 안 될 때만 스크린샷 OCR을 씁니다. PC: 창을 한 번 캡처해 기기 안에서 글자를 인식합니다. macOS는 Apple Vision 다음 RapidOCR, Windows는 RapidOCR 다음 Windows.Media.Ocr 순서이고, Gemini 키를 넣은 경우에만 Gemini를 먼저 씁니다. 보낸 사람, 시각, 날짜 구분선은 메시지 내용과 따로 나눕니다.
+**읽는 방법.** 안드로이드: 먼저 화면 구조(UI 트리)를 읽고, 안 될 때만 스크린샷 OCR을 씁니다. PC: 창을 한 번 캡처해 기기 안에서 글자를 인식합니다. macOS는 Apple Vision 다음 RapidOCR, Windows는 RapidOCR 다음 Windows.Media.Ocr 순서입니다. Gemini 키를 넣으면 첫 로컬 엔진이 약하게 읽은 화면만 Gemini가 읽습니다. 보낸 사람, 시각, 날짜 구분선은 메시지 내용과 따로 나눕니다.
 
 ## 동작 원리
 
