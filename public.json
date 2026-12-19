@@ -45,6 +45,7 @@
     "src/readback_fixtures.rs",
     "src/rapidocr.rs",
     "src/setup.rs",
+    "src/timing.rs",
     "src/rapidocr_unavailable.rs",
     "src/ffi/unsupported.rs",
     "src/ffi/windows.rs",
