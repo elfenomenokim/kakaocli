@@ -582,6 +582,7 @@ fn ax_string(e: &CFType, key: &str) -> Option<String> {
 }
 #[path = "macos/room_list.rs"]
 mod room_list;
+pub use room_list::unlock;
 pub use room_list::{
     account, close_window, composer_point, conversation_bounds, list_index, login_click,
     login_controls, login_fill, open_indexed,
@@ -743,6 +744,8 @@ pub fn doctor() -> Map<String, Value> {
         ),
     ])
 }
+
+pub use room_list::chat_list_shown;
 
 pub fn login_required() -> bool {
     false

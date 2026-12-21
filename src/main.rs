@@ -303,6 +303,7 @@ fn is_room(p: &Profile, title: &str) -> bool {
     !title.trim().is_empty()
         && !p.main.contains(&title)
         && !p.login.contains(&title)
+        && !login::lock_title(title)
         && !p.login_sheets.iter().any(|s| title.starts_with(s))
 }
 fn normal(s: &str) -> String {
@@ -760,7 +761,7 @@ fn run() -> Result<()> {
     let p = profile(version.as_deref());
     if adb.is_none() && matches!(cli.verb, Verb::Read { .. } | Verb::Send { .. }) {
         let t = Instant::now();
-        login::continue_if_needed(p, &store, idle)?;
+        login::continue_if_needed(p, &store, idle, matches!(cli.verb, Verb::Read { .. }))?;
         timing::lap("login_check", t);
     }
     match cli.verb {
@@ -781,25 +782,39 @@ fn run() -> Result<()> {
                             || p.login_sheets.iter().any(|s| w.title.starts_with(s))
                     })
                 });
-                let login_probe = login::status(p);
-                let login_state = login_probe["login_state"].as_str().unwrap_or("unconfirmed");
-                let login_ui = matches!(
-                    login_state,
-                    "credentials_required"
-                        | "other_device_confirmation_required"
-                        | "device_verification_required"
-                );
-                // From another Windows session no KakaoTalk window can be seen, so the
-                // sign-in state is unknown there, not guessed from the stored account.
+                // Outside the app's Windows session, even the sign-in form is invisible.
                 let blind = running && out_of_sight;
+                let login_probe = login::status(p);
+                let probe = login_probe["login_state"].as_str().unwrap_or("unconfirmed");
+                let login_state = if blind {
+                    "unknown"
+                } else {
+                    let login_form = login_title || native::login_required() || hidden_sign_in_form();
+                    let mut chat_visible = rooms.is_some_and(|count| count > 0);
+                    // An OCR miss on the header isn't a logout. Use the native
+                    // list in the same app without opening a room or moving tabs.
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if !chat_visible && !login_form && probe == "unconfirmed" {
+                        chat_visible = win.is_some_and(|windows| {
+                            windows.iter().any(|w| {
+                                p.main.contains(&w.title.as_str()) && native::chat_list_shown(w)
+                            })
+                        });
+                    }
+                    login::desktop_state(probe, login_form, chat_visible)
+                };
+                let app_locked = login_state == "locked";
                 let mut fields = json!({"running": running, "screen_locked": locked,
                     "login_window_detected": if blind { Value::Null } else {
-                        json!(login_ui || login_title || native::login_required() || hidden_sign_in_form())
+                        json!(login_state == "signed_out")
                     },
-                    "login_state": if blind { "unknown" } else { login_state },
+                    "login_state": login_state,
                     "window_count": win.map(Vec::len), "open_room_count": rooms,
                     "window_error": windows.err().map(|e| e.to_string()), "send_layout_known": true,
-                    "send_ready": true});
+                    "send_ready": !app_locked});
+                if app_locked {
+                    fields["instruction"] = json!(login::LOCK_MESSAGE);
+                }
                 if blind {
                     fields["login_unknown_reason"] = json!(
                         "KakaoTalk runs in another Windows session; run status in that session"
@@ -818,7 +833,10 @@ fn run() -> Result<()> {
                 }
                 let account = account::detect(index_dir, p.main, idle);
                 let login_sheet = status["login_window_detected"].as_bool() == Some(true);
-                let probe_signed = status["login_state"].as_str() == Some("signed_in");
+                let probe_signed = matches!(
+                    status["login_state"].as_str(),
+                    Some("signed_in" | "locked")
+                );
                 let running = status["running"].as_bool() == Some(true);
                 let known = account["email"].is_string() || account["phone"].is_string();
                 // The login probe outranks the stored-account guess: a sign-in form

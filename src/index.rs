@@ -440,6 +440,57 @@ fn semantic_miss<'a>(
     (d + p == tokens.len()).then_some((*room, source))
 }
 
+/// The Windows title column is fixed in UI units, not a fraction of the
+/// resizable window. The badge is a 15-unit disk with a white 나, not the
+/// similar two-bubble Open Chat icon. The baseline below is at 200% DPI.
+#[cfg(any(windows, test))]
+pub fn self_marker(
+    frame: &image::RgbImage,
+    sidebar: u32,
+    top: u32,
+    bottom: u32,
+) -> Result<Option<[u32; 3]>> {
+    if !(32..=520).contains(&sidebar) {
+        return Ok(None);
+    }
+    let size = (sidebar * 30 + 65) / 131;
+    let left = (sidebar * 291 + 65) / 131;
+    let margin = size / 4;
+    let mut found: Option<[u32; 3]> = None;
+    for y in top..bottom.min(frame.height()).saturating_sub(size) {
+        for x in left - margin..=(left + margin).min(frame.width().saturating_sub(size)) {
+            let tone = |u: u32, v: u32| {
+                let [r, g, b] = frame.get_pixel(x + u * size / 30, y + v * size / 30).0;
+                (u16::from(r) + u16::from(g) + u16::from(b)) / 3
+            };
+            let disk = tone(15, 4);
+            if disk > 150 || tone(9, 11) < disk + 85 || tone(19, 11) < disk + 85 {
+                continue;
+            }
+            // Ring, gap between the strokes, and the ㄴ and ㅏ crossbars.
+            if ![(3, 15), (26, 15), (15, 25), (14, 12), (14, 14), (22, 10)]
+                .into_iter()
+                .all(|(u, v)| tone(u, v).abs_diff(disk) < 38)
+                || ![(9, 16), (14, 17), (19, 18), (22, 14), (2, 2), (27, 27)]
+                    .into_iter()
+                    .all(|(u, v)| tone(u, v) > disk + 65)
+            {
+                continue;
+            }
+            if let Some([_, prev, _]) = found {
+                ensure!(
+                    y - prev < size / 2,
+                    "more than one chat row shows the self badge"
+                );
+            } else {
+                found = Some([x, y, size]);
+            }
+            break;
+        }
+    }
+    Ok(found)
+}
+
 fn open_self(
     p: &Profile,
     settings: &Settings,
@@ -655,6 +706,38 @@ mod tests {
             .expect("one deduplicated candidate");
         assert_eq!(found.pane, Pane::Chat);
         assert_eq!(source, "exact");
+    }
+
+    #[test]
+    fn self_marker_distinguishes_the_two_round_badges_on_a_wide_list() {
+        let mut frame = image::RgbImage::from_pixel(916, 480, image::Rgb([255; 3]));
+        let mut draw = |y0: u32, mine: bool| {
+            for y in 0..30i32 {
+                for x in 0..30i32 {
+                    let circle = |a, b, r| (x - a) * (x - a) + (y - b) * (y - b) <= r * r;
+                    let white = if mine {
+                        (8..11).contains(&x) && (9..20).contains(&y)
+                            || (8..20).contains(&x) && (17..19).contains(&y)
+                            || (18..21).contains(&x) && (8..22).contains(&y)
+                            || (19..24).contains(&x) && (13..16).contains(&y)
+                    } else {
+                        circle(10, 16, 5) || circle(18, 13, 5)
+                    };
+                    if circle(15, 15, 15) && !white {
+                        frame.put_pixel(
+                            291 + x.unsigned_abs(),
+                            y0 + y.unsigned_abs(),
+                            image::Rgb([74, 82, 92]),
+                        );
+                    }
+                }
+            }
+        };
+        draw(180, false);
+        draw(350, true);
+        assert_eq!(self_marker(&frame, 131, 150, 300).unwrap(), None);
+        let [x, y, _] = self_marker(&frame, 131, 150, 450).unwrap().unwrap();
+        assert!(x.abs_diff(291) <= 2 && y.abs_diff(350) <= 2);
     }
 
     #[test]

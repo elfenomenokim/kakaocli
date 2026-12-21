@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-21
+
+### Fixed
+
+- Windows desktop status distinguishes application lock from sign-out and reports observed login state separately from stored account identity. Account contacts are classified by format.
+- Windows chat lookup resolves Chats and Friends by native control identity and recognizes the self-chat badge on wide lists.
+- Windows four-cell lock recognition handles verified PIN entry one digit at a time.
+
 ## [0.1.8] - 2026-12-19
 
 ### Fixed

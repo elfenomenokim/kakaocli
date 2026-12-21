@@ -1,0 +1,117 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node package="com.kakao.talk" resource-id="com.kakao.talk:id/appbarLayout" class="android.widget.LinearLayout" selected="false" bounds="[0,0][904,365]" />
+  <node package="com.kakao.talk" class="android.widget.LinearLayout" selected="false" bounds="[0,0][904,365]" />
+  <node package="com.kakao.talk" class="android.widget.FrameLayout" selected="false" bounds="[0,0][904,234]" />
+  <node package="com.kakao.talk" resource-id="com.kakao.talk:id/toolbar" class="android.view.ViewGroup" selected="false" bounds="[0,0][904,234]" />
+  <node package="com.kakao.talk" resource-id="com.kakao.talk:id/toolbar_container" class="android.widget.LinearLayout" selected="false" bounds="[42,87][520,234]" />
+  <node package="com.kakao.talk" resource-id="com.kakao.talk:id/toolbar_main_title_group" class="android.widget.LinearLayout" selected="false" bounds="[42,87][206,234]" />
+  <node package="com.kakao.talk" text="더보기" resource-id="com.kakao.talk:id/toolbar_main_title_text" class="android.widget.TextView" selected="false" bounds="[42,125][195,196]" />
+  <node package="com.kakao.talk" class="androidx.appcompat.widget.LinearLayoutCompat" selected="false" bounds="[562,87][880,234]" />
+  <node package="com.kakao.talk" class="android.widget.Button" content-desc="검색 업데이트 됨" selected="false" bounds="[562,87][668,234]" />
+  <node package="com.kakao.talk" class="android.widget.Button" content-desc="QR코드스캔" selected="false" bounds="[668,87][774,234]" />
+  <node package="com.kakao.talk" class="android.widget.Button" content-desc="전체 설정 업데이트 됨" selected="false" bounds="[774,87][880,234]" />
+  <node package="com.kakao.talk" resource-id="com.kakao.talk:id/tab_layout_container" class="android.widget.LinearLayout" selected="false" bounds="[0,234][904,365]" />
+  <node package="com.kakao.talk" resource-id="com.kakao.talk:id/tab_layout" class="android.widget.HorizontalScrollView" selected="false" bounds="[0,239][904,365]" />
+  <node package="com.kakao.talk" class="android.widget.LinearLayout" selected="false" bounds="[0,239][904,365]" />
+  <node package="com.kakao.talk" class="android.widget.LinearLayout" selected="true" bounds="[0,239][171,365]" />
+  <node package="com.kakao.talk" class="android.view.ViewGroup" selected="true" bounds="[0,239][171,365]" />
+  <node package="com.kakao.talk" text="홈" resource-id="com.kakao.talk:id/tab_chip" content-desc="홈, 탭" selected="false" bounds="[42,239][163,339]" />
+  <node package="com.kakao.talk" class="android.widget.LinearLayout" selected="false" bounds="[171,239][390,365]" />
+  <node package="com.kakao.talk" class="android.view.ViewGroup" selected="false" bounds="[171,239][390,365]" />
+  <node package="com.kakao.talk" text="지갑" resource-id="com.kakao.talk:id/tab_chip" content-desc="지갑, 탭" selected="false" bounds="[179,239][382,339]" />
+  <node package="com.kakao.talk" class="android.widget.LinearLayout" selected="false" bounds="[390,239][590,365]" />
+  <node package="com.kakao.talk" class="android.view.ViewGroup" selected="false" bounds="[390,239][590,365]" />
+  <node package="com.kakao.talk" text="게임" resource-id="com.kakao.talk:id/tab_chip" content-desc="게임, 탭" selected="false" bounds="[398,239][548,339]" />
+  <node package="com.kakao.talk" class="android.widget.FrameLayout" selected="false" bounds="[0,365][904,523]" />
+  <node package="com.kakao.talk" resource-id="com.kakao.talk:id/compose_view" class="androidx.compose.ui.platform.ComposeView" selected="false" bounds="[0,365][904,523]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[0,365][904,523]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[42,381][862,523]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[42,381][862,523]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[42,381][862,523]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[87,390][210,516]" />
+  <node package="com.kakao.talk" class="android.view.View" content-desc="카카오페이" selected="false" bounds="[89,434][194,471]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[89,413][210,492]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[210,390][463,516]" />
+  <node package="com.kakao.talk" text="0원" class="android.widget.TextView" selected="false" bounds="[213,429][267,477]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[210,413][463,492]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[463,390][590,516]" />
+  <node package="com.kakao.talk" text="송금" class="android.widget.TextView" selected="false" bounds="[495,431][558,474]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[463,413][590,492]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[591,390][718,516]" />
+  <node package="com.kakao.talk" text="자산" class="android.widget.TextView" selected="false" bounds="[623,431][686,474]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[591,413][718,492]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[719,390][846,516]" />
+  <node package="com.kakao.talk" text="결제" class="android.widget.TextView" selected="false" bounds="[751,431][814,474]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[719,413][846,492]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[42,555][862,1151]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[63,584][257,773]" />
+  <node package="com.kakao.talk" class="android.view.View" content-desc="선물하기" selected="false" bounds="[63,584][257,773]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[97,587][223,700]" />
+  <node package="com.kakao.talk" text="선물하기" class="android.widget.TextView" selected="false" bounds="[68,700][252,743]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[63,584][257,773]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[257,584][451,773]" />
+  <node package="com.kakao.talk" class="android.view.View" content-desc="받은선물" selected="false" bounds="[257,584][451,773]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[291,587][417,700]" />
+  <node package="com.kakao.talk" text="받은선물" class="android.widget.TextView" selected="false" bounds="[262,700][446,743]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[257,584][451,773]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[451,584][646,773]" />
+  <node package="com.kakao.talk" class="android.view.View" content-desc="톡딜, 업데이트 됨" selected="false" bounds="[451,584][646,773]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[486,587][612,700]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[542,543][668,669]" />
+  <node package="com.kakao.talk" text="톡딜" class="android.widget.TextView" selected="false" bounds="[456,700][641,743]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[451,584][646,773]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[646,584][841,773]" />
+  <node package="com.kakao.talk" class="android.view.View" content-desc="이모티콘, 업데이트 됨" selected="false" bounds="[646,584][841,773]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[681,587][807,700]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[737,543][863,669]" />
+  <node package="com.kakao.talk" text="이모티콘" class="android.widget.TextView" selected="false" bounds="[651,700][836,743]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[646,584][841,773]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[63,773][257,962]" />
+  <node package="com.kakao.talk" class="android.view.View" content-desc="장보기" selected="false" bounds="[63,773][257,962]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[97,776][223,889]" />
+  <node package="com.kakao.talk" text="장보기" class="android.widget.TextView" selected="false" bounds="[68,889][252,932]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[63,773][257,962]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[257,773][451,962]" />
+  <node package="com.kakao.talk" class="android.view.View" content-desc="메이커스" selected="false" bounds="[257,773][451,962]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[291,776][417,889]" />
+  <node package="com.kakao.talk" text="메이커스" class="android.widget.TextView" selected="false" bounds="[262,889][446,932]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[257,773][451,962]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[451,773][646,962]" />
+  <node package="com.kakao.talk" class="android.view.View" content-desc="프렌즈, 업데이트 됨" selected="false" bounds="[451,773][646,962]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[486,776][612,889]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[542,732][668,858]" />
+  <node package="com.kakao.talk" text="프렌즈" class="android.widget.TextView" selected="false" bounds="[456,889][641,932]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[451,773][646,962]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[646,773][841,962]" />
+  <node package="com.kakao.talk" class="android.view.View" content-desc="AI국민비서" selected="false" bounds="[646,773][841,962]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[681,776][807,889]" />
+  <node package="com.kakao.talk" text="AI국민비서" class="android.widget.TextView" selected="false" bounds="[651,889][836,932]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[646,773][841,962]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[63,962][257,1151]" />
+  <node package="com.kakao.talk" class="android.view.View" content-desc="모바일신분증" selected="false" bounds="[63,962][257,1151]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[97,965][223,1078]" />
+  <node package="com.kakao.talk" text="모바일신분증" class="android.widget.TextView" selected="false" bounds="[68,1078][252,1121]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[63,962][257,1151]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[257,962][451,1151]" />
+  <node package="com.kakao.talk" class="android.view.View" content-desc="톡클라우드" selected="false" bounds="[257,962][451,1151]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[291,965][417,1078]" />
+  <node package="com.kakao.talk" text="톡클라우드" class="android.widget.TextView" selected="false" bounds="[262,1078][446,1121]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[257,962][451,1151]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[451,962][646,1151]" />
+  <node package="com.kakao.talk" class="android.view.View" content-desc="캘린더" selected="false" bounds="[451,962][646,1151]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[486,965][612,1078]" />
+  <node package="com.kakao.talk" text="캘린더" class="android.widget.TextView" selected="false" bounds="[456,1078][641,1121]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[451,962][646,1151]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[646,962][841,1151]" />
+  <node package="com.kakao.talk" class="android.view.View" content-desc="예약하기, 업데이트 됨" selected="false" bounds="[646,962][841,1151]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[681,965][807,1078]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[737,921][863,1047]" />
+  <node package="com.kakao.talk" text="예약하기" class="android.widget.TextView" selected="false" bounds="[651,1078][836,1121]" />
+  <node package="com.kakao.talk" class="android.widget.Button" selected="false" bounds="[646,962][841,1151]" />
+  <node package="com.kakao.talk" class="android.widget.Button" content-desc="AI가 내 카카오톡 비밀번호를 물으면?" selected="false" bounds="[0,0][0,0]" />
+  <node package="com.kakao.talk" class="android.widget.Button" content-desc="'같이' 사진을 남기면 한정판 굿즈 선물이!" selected="false" bounds="[0,0][0,0]" />
+  <node package="com.kakao.talk" class="android.widget.Button" content-desc="쇼핑포인트 혜택 12월 15일까지!" selected="false" bounds="[0,0][0,0]" />
+  <node package="com.kakao.talk" class="android.widget.Button" content-desc="공감만 해도 카카오가 천 원 기부" selected="false" bounds="[0,0][0,0]" />
+  <node package="com.kakao.talk" class="android.view.View" selected="false" bounds="[0,0][904,104]" />
+</hierarchy>

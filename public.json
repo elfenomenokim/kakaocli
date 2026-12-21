@@ -74,6 +74,9 @@
     "src/android_fixtures/tablet_chats.xml",
     "src/android_fixtures/tablet_friends.xml",
     "docs/social.json",
-    "docs/social.png"
+    "docs/social.png",
+    "src/android_fixtures/fold4_more.xml",
+    "src/android_fixtures/fold4_settings.xml",
+    "src/login_fixtures/windows_four_cell_lock.json"
   ]
 }

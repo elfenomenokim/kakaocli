@@ -31,7 +31,55 @@ pub struct Account {
     #[serde(default)]
     read_at: u64,
 }
+pub fn is_email(value: &str) -> bool {
+    value.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty()
+            && !domain.is_empty()
+            && !domain.contains('@')
+            && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
+
+pub fn is_phone(value: &str) -> bool {
+    let number = value.strip_prefix('+').unwrap_or(value);
+    number
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-' | '(' | ')' | '.'))
+        && (7..=15).contains(&number.bytes().filter(u8::is_ascii_digit).count())
+}
+
+// The last login token is an identifier, not necessarily the phone key in
+// login_list.dat. Only a matching phone -> email pair identifies a second field.
+#[cfg(any(windows, test))]
+pub fn pc_login(last: &str, list: &str) -> Option<(Option<String>, Option<String>)> {
+    let id = last.split('|').nth(1)?.trim();
+    if is_email(id) {
+        return Some((Some(id.to_owned()), None));
+    }
+    if !is_phone(id) {
+        return None;
+    }
+    let mut tokens = list.split('|').map(str::trim);
+    let email = tokens
+        .find(|token| *token == id)
+        .and_then(|_| tokens.next())
+        .filter(|token| is_email(token))
+        .map(str::to_owned);
+    Some((email, Some(id.to_owned())))
+}
+
 impl Account {
+    // Old caches can hold an email in phone, including on the cached-only path.
+    fn normalized(mut self) -> Self {
+        let email = self.email.take();
+        let phone = self.phone.take();
+        let fields = [email.as_deref(), phone.as_deref()];
+        let mut contacts = fields.into_iter().flatten().map(str::trim);
+        self.email = contacts.clone().find(|s| is_email(s)).map(str::to_owned);
+        self.phone = contacts.find(|s| is_phone(s)).map(str::to_owned);
+        self
+    }
+
     fn fresh(&self) -> bool {
         now().saturating_sub(self.read_at) < MAX_STALE_SECONDS
     }
@@ -65,7 +113,7 @@ fn read(dir: &Path) -> Option<Account> {
         .take(8192)
         .read_to_string(&mut raw)
         .ok()?;
-    serde_json::from_str(&raw).ok()
+    serde_json::from_str(&raw).ok().map(Account::normalized)
 }
 fn write(dir: &Path, account: &Account) {
     let Ok(raw) = serde_json::to_string(account) else {
@@ -103,6 +151,10 @@ pub fn detect(dir: &Path, main_titles: &[&str], idle: u64) -> Value {
             Value::Null
         };
     };
+    // Do not fill a missing contact from a different account's last login.
+    let same = (email.is_some() && email == previous.email)
+        || (phone.is_some() && phone == previous.phone);
+    let previous = if same { previous } else { Account::default() };
     let account = Account {
         name: name.or(previous.name),
         email: email.or(previous.email),
@@ -112,4 +164,35 @@ pub fn detect(dir: &Path, main_titles: &[&str], idle: u64) -> Value {
     };
     write(dir, &account);
     account.value(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pc_login_uses_the_identifier_format_not_its_position() {
+        let mail = "user@example.test";
+        let phone = "+1 (202) 555-0100";
+        let list = format!("|{phone}|{mail}|");
+        let (e, p) = pc_login(&format!("|{mail}|"), &list).unwrap();
+        assert_eq!((e.as_deref(), p.as_deref()), (Some(mail), None));
+        let (e, p) = pc_login(&format!("|{phone}|"), &list).unwrap();
+        assert_eq!((e.as_deref(), p.as_deref()), (Some(mail), Some(phone)));
+        assert!(pc_login("|invalid|", &list).is_none());
+        assert!(pc_login("|not@|", &list).is_none());
+    }
+
+    #[test]
+    fn stale_phone_slot_is_repaired_before_reuse() {
+        let mut account = Account {
+            phone: Some("user@example.test".into()),
+            ..Account::default()
+        }
+        .normalized();
+        assert!(account.phone.is_none());
+        assert!(account.email.is_some());
+        account.phone = Some("010-0000-0000".into());
+        assert_eq!(account.clone().normalized().phone, account.phone);
+    }
 }

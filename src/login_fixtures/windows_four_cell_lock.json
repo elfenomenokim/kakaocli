@@ -1,0 +1,21 @@
+{
+  "source": "Windows KakaoTalk 2026-12-20: visible heading, cropped Windows OCR, and sanitized UIA projection; no account, handle, or PIN data retained",
+  "lock": {
+    "title": "카카오톡",
+    "window_class": "EVA_Window_Dblclk",
+    "heading": "잠금모드 상태입니다",
+    "native_ocr": "잠금모드 상태임 니 다",
+    "edits": [
+      {"role":"Edit","class":"Edit","automation_id":"100","offscreen":false,"disabled":false},
+      {"role":"Edit","class":"Edit","automation_id":"100","offscreen":false,"disabled":true},
+      {"role":"Edit","class":"Edit","automation_id":"100","offscreen":false,"disabled":true},
+      {"role":"Edit","class":"Edit","automation_id":"100","offscreen":false,"disabled":true}
+    ]
+  },
+  "sign_in_control": {
+    "source": "Negative control: account and password form, not a PIN prompt",
+    "title": "카카오톡",
+    "heading": "비밀번호 · 잠금모드로 자동로그인",
+    "edit_count": 2
+  }
+}

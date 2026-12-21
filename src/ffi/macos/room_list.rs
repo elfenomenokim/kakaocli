@@ -237,7 +237,14 @@ fn table(window: &CFType) -> Option<(CFRetained<CFType>, CFRetained<CFType>)> {
             Some((scroll, table))
         })
 }
-/// Use the exact conversation's history viewport, excluding a floating pinned notice.
+/// Check the existing list only; status never changes tabs for this probe.
+pub fn chat_list_shown(main: &Window) -> bool {
+    let Ok(ax) = app_ax(main) else { return false };
+    matching_window(&ax, main).is_some_and(|win| {
+        pane(&children(&win, "AXChildren")).is_some() && table(&win).is_some()
+    })
+}
+
 pub fn login_controls(window: &Window) -> Option<Vec<Line>> {
     fn collect(e: &CFType, origin: [i32; 4], depth: u8, out: &mut Vec<Line>) {
         let role = ax_string(e, "AXRole").unwrap_or_default();
@@ -331,6 +338,69 @@ fn login_paste(ax: &CFType, win: &CFType, pid: i32, field: &CFType, text: &str) 
         );
     }
     result
+}
+
+/// The lock view has one secure field and a confirmation button, not
+/// the account + password pair of the sign-in view.
+pub fn unlock(window: &Window, store: &crate::keys::Store, idle: u64) -> Result<bool> {
+    navigation_guard(idle)?;
+    let ax = app_ax(window)?;
+    let win = matching_window(&ax, window).context("KakaoTalk lock window not found")?;
+    let controls = children(&win, "AXChildren");
+    let fields: Vec<_> = controls.iter().filter(|e| role(e, "AXTextField")).collect();
+    let [field] = fields.as_slice() else {
+        return Ok(false);
+    };
+    if ax_string(field, "AXSubrole").as_deref() != Some("AXSecureTextField")
+        || !controls.iter().any(|e| {
+            role(e, "AXStaticText")
+                && content(e).is_some_and(|s| {
+                    crate::login::lock_text(&s.to_lowercase().replace(char::is_whitespace, ""))
+                })
+        })
+    {
+        return Ok(false);
+    }
+    let Some(secret) = ax_string(field, "AXPlaceholderValue").and_then(|s| store.unlock_secret(&s))
+    else {
+        return Ok(false);
+    };
+    let submit = controls
+        .iter()
+        .find(|e| {
+            role(e, "AXButton")
+                && matches!(
+                    label(e).as_deref(),
+                    Some("확인" | "잠금 해제" | "OK" | "Unlock")
+                )
+        })
+        .context("KakaoTalk unlock button not found")?;
+    let pid = i32::try_from(window.pid)?;
+    let _front = raise(&ax, &win, pid, idle)?;
+    // Lock mode focuses its own secure field. Don't take the pointer or
+    // put a secret on the pasteboard. Stop if that focus ever changes.
+    let check = || -> Result<()> {
+        focused(&ax, &win, pid)?;
+        ensure!(
+            ax_get(&ax, "AXFocusedUIElement").is_some_and(|e| *e == ***field)
+                && ax_string(field, "AXSubrole").as_deref() == Some("AXSecureTextField"),
+            "KakaoTalk unlock field focus changed"
+        );
+        Ok(())
+    };
+    check()?;
+    key(pid, 0, CGEventFlags::MaskCommand)?;
+    for ch in secret.chars() {
+        check()?;
+        unicode(pid, ch.encode_utf16(&mut [0; 2]))?;
+    }
+    sleep(Duration::from_millis(140));
+    check()?;
+    ensure!(
+        unsafe { AXUIElementPerformAction(&**submit, &CFString::from_str("AXPress")) } == 0,
+        "KakaoTalk did not accept the unlock action"
+    );
+    Ok(true)
 }
 
 pub fn login_fill(
@@ -1003,28 +1073,25 @@ pub fn account(main_titles: &[&str], idle: u64) -> Option<AccountInfo> {
     let mut texts = Vec::new();
     collect(&win, 0, &mut texts);
     let _ = switch(&ax, &win, pid, original);
-    let email = texts.iter().find(|t| {
-        t.contains('@')
-            && t.len() <= 120
-            && t.chars()
-                .all(|c| !c.is_whitespace() && !c.is_control())
-    })?;
-    let index = texts.iter().position(|t| t == email)?;
+    let email = texts.iter().position(|t| t.len() <= 120 && crate::account::is_email(t));
+    let contact = email.or_else(|| texts.iter().position(|t| crate::account::is_phone(t)))?;
     let labels = [
         "더보기", "친구", "채팅", "메일", "캘린더", "톡캘린더", "이모티콘", "선물하기", "톡딜",
         "실험실", "내 결제", "공지사항", "환경설정", "도움말", "카카오톡 정보", "업데이트",
     ];
-    let name = texts[..index]
+    let name = texts[..contact]
         .iter()
         .rev()
         .find(|t| {
             !t.contains('@')
+                && !crate::account::is_phone(t)
                 && t.len() <= 40
                 && !labels.contains(&t.as_str())
                 && !t.chars().all(|c| c.is_ascii_digit())
         })
         .cloned();
-    Some((name, Some(email.clone()), None, "more_pane"))
+    let phone = email.is_none().then(|| texts[contact].clone());
+    Some((name, email.map(|i| texts[i].clone()), phone, "more_pane"))
 }
 
 /// The conversation composer's center, found in the live Accessibility tree.

@@ -345,6 +345,28 @@ impl Store {
             })
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn unlock_pin(&self) -> Option<String> {
+        const KEY: &str = "KAKAOTALK_PIN";
+        env(KEY)
+            .or_else(|| self.files.iter().find_map(|f| file_value(f, KEY)))
+            .filter(|pin| (4..=8).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    /// A PIN and an account password are not interchangeable. Never try one
+    /// as a fallback for the other, or for an unrecognized prompt.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn unlock_secret(&self, prompt: &str) -> Option<String> {
+        let prompt = prompt.to_lowercase().replace(char::is_whitespace, "");
+        if prompt.contains("pin") || prompt.contains("간편비밀번호") {
+            return self.unlock_pin();
+        }
+        if prompt.contains("비밀번호") || prompt.contains("password") {
+            return self.kakao().map(|(creds, _)| creds.password);
+        }
+        None
+    }
+
     pub fn run(&self, action: Action) -> Result<Value> {
         match action {
             Action::List => {

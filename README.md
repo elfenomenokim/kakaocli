@@ -70,12 +70,12 @@ Details: [Privacy](#privacy), [Limits](#limits), [SECURITY.md](SECURITY.md).
 
 ## Install
 
-Pick one. Releases are on the [v0.1.8 page](../../releases/tag/v0.1.8); checksums for every file are in `SHA256SUMS.txt` there.
+Pick one. Releases are on the [v0.1.9 page](../../releases/tag/v0.1.9); checksums for every file are in `SHA256SUMS.txt` there.
 
 | You use | Install |
 |---|---|
-| **macOS** (Apple silicon or Intel, one universal binary) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.8/kakaocli-0.1.8-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
-| **Windows x64** | Download [kakaocli-0.1.8-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.8/kakaocli-0.1.8-windows-x64.zip) and unzip to `%LOCALAPPDATA%\kakaocli\`. It carries the official Microsoft ONNX Runtime DLLs for local OCR. |
+| **macOS** (Apple silicon or Intel, one universal binary) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.9/kakaocli-0.1.9-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
+| **Windows x64** | Download [kakaocli-0.1.9-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.9/kakaocli-0.1.9-windows-x64.zip) and unzip to `%LOCALAPPDATA%\kakaocli\`. It carries the official Microsoft ONNX Runtime DLLs for local OCR. |
 | **Any OS with Rust** (Android path on Linux) | `cargo install kakaocli` (Rust 1.89+). On Windows prefer the zip: it bundles the DLLs RapidOCR needs. |
 | **From source** | `cargo build --release --locked`. Windows also needs the MSVC C++ build tools and `onnxruntime.dll` + `onnxruntime_providers_shared.dll` from the [Microsoft.ML.OnnxRuntime 1.26.0 NuGet package](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.26.0) (package SHA-256 `50cc3772668f04b8373ad65a36793f94699bc4e818f6e691fc68f1578c38ce42`) beside the exe; include the package license if you redistribute them. |
 
@@ -188,7 +188,8 @@ Plain status, not hopes. "Tested" means we ran the release build against a real 
 | Setup | Status |
 |---|---|
 | macOS, Apple silicon (Mac mini M4) | Tested: read, send |
-| Windows 11 x64 laptop, KakaoTalk 26.10.0.5364 | Tested: read, send. Other KakaoTalk versions are **read-only** (no known send layout) |
+| Windows 11 x64 laptop, KakaoTalk 26.10.0.5364 | Tested: read, send |
+| Windows 11 x64 desktop, KakaoTalk 26.11.0.5380 | Tested: read. Sending is enabled (same measured layout as 26.10); no live send recorded yet. Other KakaoTalk versions are **read-only** (no known send layout) |
 | Android tablet: Galaxy Tab S8 Ultra (portrait) | Tested: chats, read, send |
 | Android tablet: iPlay 60 (portrait) | Tested: chats. Other commands: no result recorded here |
 | Android foldable: Galaxy Z Fold4, KakaoTalk 26.10.2, kakaocli 0.1.1 | **Cover panel** (904x2316, closed): `setup --check`, `doctor`, `status`, `chats` (8 rooms), self-chat read, dry-run and one guarded self-chat send with read-back passed. **Main panel** (1812x2176): `setup --check`, `doctor`, `status`, `chats` (10 rooms) and an independent read-back of the same message passed; no send from the main panel. The main panel was tested with a temporary Android "opened" fold-state override because the hinge cannot be opened remotely; **physically unfolding the phone was not tested.** |
@@ -265,7 +266,7 @@ Environment: `KAKAOTALK_ID` / `KAKAOTALK_PASSWORD` (login), `GEMINI_API_KEY`, `G
 ## Limits
 
 - Reads return only the visible conversation. Times and senders can be `null`; repeated identical lines are not unique message IDs.
-- Windows send layout is verified against KakaoTalk 26.10.0.5364 only; other versions are read-only. macOS needs no per-version profile.
+- Windows can send on KakaoTalk 26.10.0.5364 (sends tested) and 26.11.0.5380 (same measured layout, no live send recorded yet); other versions are read-only. macOS needs no per-version profile.
 - Small or low-contrast text, stickers and text inside images are not transcribed.
 - One desktop sign-in per account is Kakao's rule, not ours.
 - A send is one line (4000 UTF-16 units at most). A desktop read-back sees only the visible conversation; without Screen Recording (macOS) or on a locked desktop it cannot verify and reports `delivery_verified: false` with the reason.

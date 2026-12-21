@@ -1157,32 +1157,42 @@ fn click_window(w: &Window, xy: [f64; 2], min_idle: u64, count: usize) -> Result
     }
     Ok(())
 }
-fn list_pane(lines: &[Line]) -> Option<Pane> {
-    // The capture includes the window chrome, so the tab header sits a little
-    // lower on a taller window (26.10: about 0.09 of the frame).
-    let header = lines
-        .iter()
-        .filter(|l| l.rect[1] < 0.13 && (0.12..0.45).contains(&l.rect[0]));
-    if header.clone().any(|l| {
-        let text = l.text.trim();
-        text.starts_with("친구") || text == "Friends"
-    }) {
-        return Some(Pane::Friend);
+fn named_list_pane(class: &str, name: &str) -> Option<Pane> {
+    // The sidebar is owner-drawn. Its active pane is a native named view, not
+    // the OCR text drawn into its header. Older builds use the view name as its class.
+    let role = match class {
+        "EVA_Window" | "EVA_Window_Dblclk" | "EVA_ChildWindow" => name,
+        _ => class,
+    };
+    if role.starts_with("ChatRoomListView_") {
+        Some(Pane::Chat)
+    } else if role.starts_with("ContactListView_") {
+        Some(Pane::Friend)
+    } else {
+        None
     }
-    let has_filter = lines.iter().any(|l| {
-        (0.06..0.20).contains(&l.rect[1]) && matches!(l.text.trim(), "전체" | "All")
-    });
-    if header.into_iter().any(|l| {
-        let text = l.text.trim();
-        text.starts_with("채팅") || text == "Chats"
-    }) || has_filter
-        && lines
-            .iter()
-            .any(|l| l.rect[1] < 0.13 && matches!(l.text.trim(), "오픈채팅" | "Open Chat"))
-    {
-        return Some(Pane::Chat);
+}
+
+fn list_pane(main: &Window) -> Option<Pane> {
+    unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
+        if unsafe { IsWindowVisible(h) }.as_bool() {
+            let mut name = [0u16; 128];
+            let n = unsafe { GetClassNameW(h, &mut name) }.max(0) as usize;
+            if let Some(pane) = named_list_pane(&String::from_utf16_lossy(&name[..n]), &window_title(h)) {
+                unsafe { &mut *(data.0 as *mut Vec<Pane>) }.push(pane);
+            }
+        }
+        BOOL(1)
     }
-    None
+    let h = checked_window(main).ok()?;
+    let mut panes = Vec::<Pane>::new();
+    unsafe {
+        let _ = EnumChildWindows(Some(h), Some(visit), LPARAM(&mut panes as *mut _ as isize));
+    }
+    match panes.as_slice() {
+        [pane] => Some(*pane),
+        _ => None,
+    }
 }
 /// A chat row's member or unread count that OCR joined to the name ("데이타방 59").
 fn without_count(name: &str) -> String {
@@ -1273,11 +1283,73 @@ pub fn login_fill(
         std::thread::sleep(Duration::from_millis(400));
     }
     let _front = focus_main(window, idle)?;
-    let h = checked_window(window)?;
-    struct Fields {
-        plain: Vec<HWND>,
-        secure: Vec<HWND>,
+    let fields = login_fields(checked_window(window)?);
+    let [password] = fields.secure.as_slice() else {
+        bail!("KakaoTalk did not expose a unique secure password field");
+    };
+    let [px, py, _, ph] = rect(*password)?;
+    let mut ids = fields.plain.into_iter().filter(|f| {
+        rect(*f).is_ok_and(|[x, y, _, sh]| (x - px).abs() < ph / 2 && y < py && py - y <= 3 * sh)
+    });
+    let id = ids
+        .next()
+        .context("KakaoTalk account ID field is not verifiable")?;
+    ensure!(
+        ids.next().is_none(),
+        "KakaoTalk exposes more than one account ID field"
+    );
+    submit_form(window, Some((id, &creds.id)), *password, &creds.password)
+}
+
+/// Never submit a PIN to the two-field sign-in form, even if the previous
+/// capture showed a lock. Recheck the prompt and secure edit on this handle.
+pub fn unlock(window: &Window, store: &crate::keys::Store, idle: u64) -> Result<bool> {
+    let _dpi = Dpi::aware();
+    guard(idle)?;
+    if pin_fields(window).is_some() {
+        if !split_pin_locked(window) {
+            return Ok(false);
+        }
+        let Some(pin) = store.unlock_pin().filter(|pin| pin.len() == 4) else {
+            return Ok(false);
+        };
+        return enter_split_pin(window, &pin, idle);
     }
+    let Some(lines) = ocr::native_lines(&capture(window)?, 2000) else {
+        return Ok(false);
+    };
+    let prompt: String = lines
+        .iter()
+        .flat_map(|l| l.text.chars())
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    if !crate::login::lock_prompt(&window.title, &lines, &prompt) {
+        return Ok(false);
+    }
+    let fields = login_fields(checked_window(window)?);
+    if !fields.plain.is_empty() {
+        return Ok(false);
+    }
+    let ([field], Some(secret)) = (fields.secure.as_slice(), store.unlock_secret(&prompt)) else {
+        return Ok(false);
+    };
+    let _front = focus_main(window, idle)?;
+    let current = login_fields(checked_window(window)?);
+    if !current.plain.is_empty() || current.secure != fields.secure {
+        return Ok(false);
+    }
+    submit_form(window, None, *field, &secret)?;
+    Ok(true)
+}
+
+#[derive(Default)]
+struct Fields {
+    plain: Vec<HWND>,
+    secure: Vec<HWND>,
+}
+
+fn login_fields(h: HWND) -> Fields {
     unsafe extern "system" fn visit(child: HWND, ptr: LPARAM) -> BOOL {
         if !unsafe { IsWindowVisible(child) }.as_bool() {
             return BOOL(1);
@@ -1296,10 +1368,7 @@ pub fn login_fill(
         }
         BOOL(1)
     }
-    let mut fields = Fields {
-        plain: Vec::new(),
-        secure: Vec::new(),
-    };
+    let mut fields = Fields::default();
     unsafe {
         let _ = EnumChildWindows(
             Some(h),
@@ -1307,20 +1376,146 @@ pub fn login_fill(
             LPARAM((&mut fields as *mut Fields) as isize),
         );
     }
-    let [password] = fields.secure.as_slice() else {
-        bail!("KakaoTalk did not expose a unique secure password field");
+    fields
+}
+
+fn secure_length(field: HWND) -> Option<usize> {
+    let mut length = 0usize;
+    // Ask only for the length, never the contents of a secure edit in another process.
+    let status = unsafe {
+        SendMessageTimeoutW(
+            field,
+            WM_GETTEXTLENGTH,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            300,
+            Some(&mut length),
+        )
     };
-    let [px, py, _, ph] = rect(*password)?;
-    let mut ids = fields.plain.into_iter().filter(|f| {
-        rect(*f).is_ok_and(|[x, y, _, sh]| (x - px).abs() < ph / 2 && y < py && py - y <= 3 * sh)
-    });
-    let id = ids
-        .next()
-        .context("KakaoTalk account ID field is not verifiable")?;
-    ensure!(
-        ids.next().is_none(),
-        "KakaoTalk exposes more than one account ID field"
-    );
+    (status.0 != 0).then_some(length)
+}
+
+fn pin_fields(window: &Window) -> Option<[HWND; 4]> {
+    let h = checked_window(window).ok()?;
+    let fields = login_fields(h);
+    let [a, b, c, d] = *fields.secure.as_slice() else {
+        return None;
+    };
+    let parent = unsafe { GetParent(a) }.ok()?;
+    if !fields.plain.is_empty()
+        || !fields.secure.iter().all(|&cell| {
+            // login_fields already restricts these to visible ES_PASSWORD edits.
+            unsafe {
+                GetParent(cell).ok() == Some(parent)
+                    && GetWindowLongPtrW(cell, GWL_STYLE) & ES_NUMBER as isize != 0
+            }
+        })
+    {
+        return None;
+    }
+    let cells = [
+        (a, rect(a).ok()?),
+        (b, rect(b).ok()?),
+        (c, rect(c).ok()?),
+        (d, rect(d).ok()?),
+    ];
+    crate::login::pin_row(cells, window.rect)
+}
+
+/// The owner-drawn heading is immediately above the four native PIN edits.
+/// Read only that strip: full-window OCR also reads the account hint and the
+/// forgotten-PIN footer. A four-box row on its own is not sufficient evidence.
+pub fn split_pin_locked(window: &Window) -> bool {
+    fn heading(window: &Window, cells: [HWND; 4]) -> Result<Vec<Line>> {
+        let [x, y, _, h] = rect(cells[0])?;
+        let [right, _, w, _] = rect(cells[3])?;
+        let [wx, wy, ww, wh] = window.rect;
+        let span = right + w - x;
+        let fx = |px: i32| (px - wx) as f32 / ww as f32;
+        let fy = |py: i32| (py - wy) as f32 / wh as f32;
+        ocr_region(
+            &capture(window)?,
+            [fx(x - span), fy(y - 4 * h), fx(right + w + span), fy(y)],
+        )
+    }
+    let _dpi = Dpi::aware();
+    let Some(cells) = pin_fields(window) else {
+        return false;
+    };
+    heading(window, cells).is_ok_and(|lines| {
+        let text = lines.into_iter().map(|line| line.text).collect::<String>();
+        crate::login::split_pin_prompt(cells.len(), 0, &text)
+    })
+}
+
+/// KakaoTalk advances between the four boxes itself. Do not use the clipboard,
+/// type past a focus change or send Enter into the window that replaces the lock.
+fn enter_split_pin(window: &Window, pin: &str, idle: u64) -> Result<bool> {
+    let Some(cells) = pin_fields(window) else {
+        return Ok(false);
+    };
+    // 26.11 enables only the current cell; the remaining three are visible but disabled.
+    if !unsafe { IsWindowEnabled(cells[0]) }.as_bool()
+        || cells.iter().any(|&cell| secure_length(cell) != Some(0))
+    {
+        return Ok(false);
+    }
+    let _front = focus_main(window, idle)?;
+    if focused_edit(check_send_focus(window)?).ok() != Some(cells[0]) {
+        let [x, y, w, h] = rect(cells[0])?;
+        let [wx, wy, ww, wh] = window.rect;
+        click_window(
+            window,
+            [
+                f64::from(x + w / 2 - wx) / f64::from(ww),
+                f64::from(y + h / 2 - wy) / f64::from(wh),
+            ],
+            0,
+            1,
+        )?;
+    }
+    let mut last = last_input()?;
+    for (i, digit) in pin.bytes().enumerate() {
+        let start = std::time::Instant::now();
+        loop {
+            if last_input()? != last || pin_fields(window) != Some(cells) {
+                return Ok(false);
+            }
+            let focus = focused_edit(check_send_focus(window)?)?;
+            if focus == cells[i]
+                && unsafe { IsWindowEnabled(cells[i]) }.as_bool()
+                && cells
+                    .iter()
+                    .enumerate()
+                    .all(|(j, &cell)| secure_length(cell) == Some(usize::from(j < i)))
+            {
+                break;
+            }
+            if !cells.contains(&focus) || start.elapsed() >= Duration::from_millis(450) {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if focused_edit(check_send_focus(window)?)? != cells[i]
+            || !unsafe { IsWindowEnabled(cells[i]) }.as_bool()
+            || last_input()? != last
+        {
+            return Ok(false);
+        }
+        let vk = VIRTUAL_KEY(u16::from(digit));
+        inject(&[key(vk, false), key(vk, true)])?;
+        last = last_input()?;
+    }
+    Ok(true)
+}
+
+fn submit_form(
+    window: &Window,
+    account: Option<(HWND, &str)>,
+    password: HWND,
+    secret: &str,
+) -> Result<()> {
     let paste = |field, text: &str, secure: bool| -> Result<()> {
         let [x, y, w, height] = rect(field)?;
         let [wx, wy, ww, wh] = window.rect;
@@ -1342,7 +1537,11 @@ pub fn login_fill(
         let mut clip = Clipboard::new()?;
         clip.install(text)?;
         ensure!(
-            focused_edit(check_send_focus(window)?)? == field && last_input()? == last,
+            focused_edit(check_send_focus(window)?)? == field
+                && last_input()? == last
+                && (!secure
+                    || unsafe { GetWindowLongPtrW(field, GWL_STYLE) } as u32 & ES_PASSWORD as u32
+                        != 0),
             "KakaoTalk login field focus changed"
         );
         inject(&[
@@ -1366,29 +1565,19 @@ pub fn login_fill(
                 unsafe { GetWindowLongPtrW(field, GWL_STYLE) } as u32 & ES_PASSWORD as u32 != 0,
                 "KakaoTalk password field is no longer secure"
             );
-            let mut length = 0usize;
-            let status = unsafe {
-                SendMessageTimeoutW(
-                    field,
-                    WM_GETTEXTLENGTH,
-                    WPARAM(0),
-                    LPARAM(0),
-                    SMTO_ABORTIFHUNG,
-                    300,
-                    Some(&mut length),
-                )
-            };
-            status.0 != 0 && length == text.encode_utf16().count()
+            secure_length(field) == Some(text.encode_utf16().count())
         } else {
             edit_text(field)? == text
         };
         ensure!(verified, "KakaoTalk did not verify the login field");
         Ok(())
     };
-    paste(id, &creds.id, false)?;
-    paste(*password, &creds.password, true)?;
+    if let Some((id, text)) = account {
+        paste(id, text, false)?;
+    }
+    paste(password, secret, true)?;
     ensure!(
-        focused_edit(check_send_focus(window)?)? == *password,
+        focused_edit(check_send_focus(window)?)? == password,
         "KakaoTalk login field focus changed before submit"
     );
     inject(&[key(VK_RETURN, false), key(VK_RETURN, true)])
@@ -1554,16 +1743,34 @@ fn tab_point(main: &Window, to: Pane) -> Result<[f64; 2]> {
     // Measure the visible list view in physical coordinates rather than assuming
     // that its internal scale equals either the current monitor or system DPI.
     let view = list_view_bounds(main)?;
-    let sidebar = f64::from(view[0] - main.rect[0]);
-    let x = sidebar / 2.0 / f64::from(main.rect[2]);
-    let y = sidebar * (if to == Pane::Friend { 57.0 } else { 118.0 })
-        / 64.0
-        / f64::from(main.rect[3]);
-    ensure!(
-        (0.04..0.16).contains(&x) && (0.03..0.30).contains(&y),
-        "unrecognized KakaoTalk tab layout"
-    );
-    Ok([x, y])
+    tab_offset(main.rect, view, to).context("unrecognized KakaoTalk tab layout")
+}
+
+fn tab_offset(main: [i32; 4], view: [i32; 4], to: Pane) -> Option<[f64; 2]> {
+    let sidebar = view[0] - main[0];
+    let y = f64::from(sidebar) * (if to == Pane::Friend { 57.0 } else { 118.0 }) / 64.0;
+    (sidebar > 0 && sidebar < main[2] && (0.0..f64::from(main[3])).contains(&y)).then(|| {
+        [f64::from(sidebar) / 2.0 / f64::from(main[2]), y / f64::from(main[3])]
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn native_list_pane_and_tab_offset_do_not_depend_on_window_width() {
+    let sidebar = 72;
+    for width in 360..=1920 {
+        let main = [200, 10, width, 1040];
+        let view = [main[0] + sidebar, 110, width - sidebar, 800];
+        for (name, pane) in [("ChatRoomListView_0x1", Pane::Chat), ("ContactListView_0x2", Pane::Friend)] {
+            assert_eq!(named_list_pane("EVA_Window", name), Some(pane));
+            let [x, _] = tab_offset(main, view, pane).unwrap();
+            assert_eq!((x * f64::from(width)).round(), f64::from(sidebar / 2));
+        }
+    }
+    assert_eq!(named_list_pane("ContactListView_0x2", ""), Some(Pane::Friend));
+    assert_eq!(named_list_pane("Edit", "ChatRoomListView_0x1"), None);
+    assert_eq!(named_list_pane("EVA_VH_ListControl_Dblclk", "ChatRoomListCtrl_0x1"), None);
+    assert_eq!(tab_offset([0, 0, 360, 1040], [0, 0, 360, 800], Pane::Chat), None);
 }
 /// Switch tabs without touching the person's pointer or front window.
 fn switch_pane_background(main: &Window, to: Pane) -> Result<Vec<Line>> {
@@ -1574,12 +1781,11 @@ fn switch_pane_background(main: &Window, to: Pane) -> Result<Vec<Line>> {
     };
     post_click(checked_window(main)?, point, 1)?;
     std::thread::sleep(Duration::from_millis(320));
-    let lines = ocr(&capture(main)?)?;
     ensure!(
-        list_pane(&lines) == Some(to),
+        list_pane(main) == Some(to),
         "KakaoTalk did not show the expected tab"
     );
-    Ok(lines)
+    ocr(&capture(main)?)
 }
 /// The chat list's search field: the `Edit` directly inside `ChatRoomListView_*`.
 ///
@@ -1668,18 +1874,27 @@ fn search_and_open(main: &Window, p: &Profile, name: &str, self_chat: bool) -> R
     let person = foreground_window();
     let before: Vec<_> = windows()?.iter().map(|w| w.id).collect();
     let result = (|| -> Result<Window> {
+        // 26.11 can hide the list control while showing search results.
+        let layout = if self_chat { list_view_bounds(main).ok() } else { None };
         let typed = std::time::Instant::now();
         set_control_text(field, name)?;
         let wanted = crate::fold(name);
         let mut first = String::new();
-        let mut lines = Vec::new();
+        let mut verified_self = false;
         // Only the first result row is read (a crop reads in a fraction of the whole
         // window's time), as soon as KakaoTalk has filtered the list.
         while typed.elapsed() < Duration::from_millis(3000) {
             std::thread::sleep(Duration::from_millis(100));
-            lines = ocr_region(&capture(main)?, FIRST_RESULT)?;
+            let frame = capture(main)?;
+            let lines = ocr_region(&frame, FIRST_RESULT)?;
             first = first_search_result(lines.clone());
             if search_result_is(&first, &wanted) {
+                if self_chat {
+                    let marker = self_marker(main, &frame, layout, true)?;
+                    verified_self = first_result_row(&lines)
+                        .iter()
+                        .any(|piece| marked_row(marker.as_ref(), &lines, piece));
+                }
                 break;
             }
         }
@@ -1689,7 +1904,7 @@ fn search_and_open(main: &Window, p: &Profile, name: &str, self_chat: bool) -> R
             "the first search result is {first:?}"
         );
         ensure!(
-            !self_chat || first_result_row(&lines).iter().any(|piece| ocr::self_badge(&lines, piece)),
+            !self_chat || verified_self,
             "the first search result is not the self chat"
         );
         let entered = std::time::Instant::now();
@@ -1832,6 +2047,70 @@ fn find_row_by_scrolling(main: &Window, pane: Pane, wanted: &str, name: &str) ->
     )
 }
 
+/// Keep the search inside the list, never in a profile photo, advert or message.
+fn self_marker(
+    main: &Window,
+    frame: &RgbImage,
+    layout: Option<[i32; 4]>,
+    search: bool,
+) -> Result<Option<Line>> {
+    let Some([x, y, _, h]) = layout else {
+        return Ok(None);
+    };
+    let [left, top, width, height] = main.rect;
+    let scaled = |n: i32, pixels: u32, extent: i32| {
+        u32::try_from(i64::from(n) * i64::from(pixels) / i64::from(extent)).unwrap_or(0)
+    };
+    let sidebar = scaled(x - left, frame.width(), width);
+    let (first, end) = if search {
+        (frame.height() * 6 / 100, frame.height() * 34 / 100)
+    } else {
+        (
+            scaled(y - top, frame.height(), height),
+            scaled(y + h - top, frame.height(), height),
+        )
+    };
+    let Some([x, y, d]) = crate::index::self_marker(frame, sidebar, first, end)? else {
+        return Ok(None);
+    };
+    let (w, h) = (frame.width() as f32, frame.height() as f32);
+    Ok(Some(Line {
+        text: String::new(),
+        rect: [x as f32 / w, y as f32 / h, d as f32 / w, d as f32 / h],
+        score: None,
+    }))
+}
+
+fn marked_row(marker: Option<&Line>, lines: &[Line], row: &Line) -> bool {
+    let Some(badge) = marker else {
+        return ocr::self_badge(lines, row);
+    };
+    let center = |l: &Line| l.rect[1] + l.rect[3] * 0.5;
+    (center(badge) - center(row)).abs() <= badge.rect[3] * 0.65
+}
+
+fn visible_self_row(main: &Window) -> Result<Option<Line>> {
+    let bounds = list_view_bounds(main)?;
+    let frame = capture(main)?;
+    let badge = self_marker(main, &frame, Some(bounds), false)?;
+    // Keep the previous OCR route on compact layouts where the name after a
+    // badge (about 2.6 sidebar widths) can reach its 42% threshold.
+    let sidebar = bounds[0] - main.rect[0];
+    if badge.is_some() || sidebar * 26 * 10 < main.rect[2] * 42 {
+        return Ok(badge);
+    }
+    let lines = ocr(&frame)?;
+    let mut mine = list_rows(lines.clone(), Pane::Chat)
+        .into_iter()
+        .filter(|row| ocr::self_badge(&lines, row));
+    let found = mine.next();
+    ensure!(
+        mine.next().is_none(),
+        "more than one chat row shows the self badge"
+    );
+    Ok(found)
+}
+
 /// Open the self chat (나와의 채팅) from the Chats list by its "나" badge. OCR misreads
 /// the name ("Fen6meno"), so the row is found by the badge and the room is the one
 /// window that appears after the click; its real title comes from Windows.
@@ -1839,29 +2118,27 @@ fn open_self_row(main: &Window, p: &Profile) -> Result<Window> {
     const SELF_CHAT_PAGES: usize = 40;
     let _dpi = Dpi::aware();
     let started = std::time::Instant::now();
-    let initial = ocr(&capture(main)?)?;
-    let current = list_pane(&initial).context("select the KakaoTalk Chats or Friends tab")?;
+    let current = list_pane(main).context("select the KakaoTalk Chats or Friends tab")?;
     if current != Pane::Chat {
         switch_pane(main, current, Pane::Chat)?;
     }
     let before: Vec<usize> = windows()?.into_iter().map(|w| w.id).collect();
-    scroll_list(main, 60)?;
+    // A previous scan may have left the list well below the first page.
+    scroll_list(main, 120)?;
+    let mut steps = 0;
     let opened = (|| {
         for _ in 0..SELF_CHAT_PAGES {
-            let lines = ocr(&capture(main)?)?;
-            let mut mine = list_rows(lines.clone(), Pane::Chat)
-                .into_iter()
-                .filter(|row| ocr::self_badge(&lines, row));
-            if let Some(row) = mine.next() {
+            if let Some(row) = visible_self_row(main)? {
                 crate::timing::lap("self_find", started);
                 let clicked = std::time::Instant::now();
-                ensure!(
-                    mine.next().is_none(),
-                    "more than one chat row shows the self badge; open the self chat manually"
-                );
                 let (list, point) = row_target(main, &row)?;
                 let container = unsafe { GetParent(list) }.ok();
                 for control in std::iter::once(list).chain(container) {
+                    // Do not click a replacement row if the list moves after capture.
+                    ensure!(
+                        visible_self_row(main)?.is_some_and(|fresh| fresh.rect == row.rect),
+                        "the self chat moved; nothing clicked"
+                    );
                     if post_click(control, point, 2).is_err() {
                         continue;
                     }
@@ -1883,10 +2160,13 @@ fn open_self_row(main: &Window, p: &Profile) -> Result<Window> {
                 bail!("KakaoTalk did not open the self chat");
             }
             scroll_list(main, -3)?;
+            steps += 3;
         }
         bail!("no chat row shows KakaoTalk's self badge")
     })();
-    let _ = scroll_list(main, 60);
+    if steps > 0 {
+        let _ = scroll_list(main, steps);
+    }
     opened
 }
 fn switch_pane(main: &Window, from: Pane, to: Pane) -> Result<Vec<Line>> {
@@ -1898,24 +2178,29 @@ fn switch_pane(main: &Window, from: Pane, to: Pane) -> Result<Vec<Line>> {
         click_window(main, [x, y], 0, 1)?;
         std::thread::sleep(Duration::from_millis(220));
     }
-    let lines = ocr(&capture(main)?)?;
     ensure!(
-        list_pane(&lines) == Some(to),
+        list_pane(main) == Some(to),
         "KakaoTalk did not show the expected tab"
     );
-    Ok(lines)
+    ocr(&capture(main)?)
 }
 pub fn list_index(main: &Window, p: &Profile, _idle: u64) -> Result<(Vec<Room>, Vec<Pane>)> {
     let _dpi = Dpi::aware();
-    let lines = ocr(&capture(main)?)?;
-    let Some(current) = list_pane(&lines) else {
+    let Some(current) = list_pane(main) else {
         return Ok((Vec::new(), Vec::new()));
     };
+    let frame = capture(main)?;
+    let lines = ocr(&frame)?;
     let mut views = vec![current];
+    let badge = if current == Pane::Chat {
+        self_marker(main, &frame, list_view_bounds(main).ok(), false)?
+    } else {
+        None
+    };
     let mut rooms: Vec<_> = list_rows(lines.clone(), current)
         .into_iter()
         .map(|l| Room {
-            me: current == Pane::Chat && ocr::self_badge(&lines, &l),
+            me: current == Pane::Chat && marked_row(badge.as_ref(), &lines, &l),
             name: normal(&l.text),
             pane: current,
         })
@@ -1928,8 +2213,13 @@ pub fn list_index(main: &Window, p: &Profile, _idle: u64) -> Result<(Vec<Room>, 
         };
         // Posted tab clicks need no focus; the foreground route is the fallback inside.
         let lines = switch_pane(main, current, other)?;
+        let badge = if other == Pane::Chat {
+            self_marker(main, &capture(main)?, list_view_bounds(main).ok(), false)?
+        } else {
+            None
+        };
         rooms.extend(list_rows(lines.clone(), other).into_iter().map(|l| Room {
-            me: other == Pane::Chat && ocr::self_badge(&lines, &l),
+            me: other == Pane::Chat && marked_row(badge.as_ref(), &lines, &l),
             name: normal(&l.text),
             pane: other,
         }));
@@ -1959,15 +2249,14 @@ pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Res
     let _dpi = Dpi::aware();
     // Read the list exactly as it is. Nothing is raised or focused before the
     // first attempt; the clicked tab and row are then posted to the window.
-    let initial = ocr(&capture(main)?)?;
-    let current = list_pane(&initial).context("select the KakaoTalk Chats or Friends tab")?;
+    let current = list_pane(main).context("select the KakaoTalk Chats or Friends tab")?;
     let pane = if target.pane == Pane::Friend {
         Pane::Friend
     } else {
         Pane::Chat
     };
     let lines = if current == pane {
-        initial
+        ocr(&capture(main)?)?
     } else {
         switch_pane(main, current, pane)?
     };
@@ -2200,21 +2489,11 @@ pub fn account(_main_titles: &[&str], _idle: u64) -> Option<AccountDetails> {
         .join("users");
     let last = std::fs::read(users.join("last_pc_login.dat")).ok()?;
     let last = String::from_utf8_lossy(&last);
-    let phone = last.split('|').nth(1)?.trim();
-    if phone.is_empty() || phone.chars().any(char::is_control) {
-        return None;
-    }
     let list = std::fs::read(users.join("login_list.dat"))
         .map(|raw| String::from_utf8_lossy(&raw).into_owned())
         .unwrap_or_default();
-    let tokens: Vec<&str> = list.split('|').map(str::trim).collect();
-    let email = tokens
-        .iter()
-        .position(|token| *token == phone)
-        .and_then(|index| tokens.get(index + 1))
-        .filter(|token| token.contains('@'))
-        .map(|token| (*token).to_string());
-    Some((None, email, Some(phone.to_string()), "pc_login"))
+    let (email, phone) = crate::account::pc_login(&last, &list)?;
+    Some((None, email, phone, "pc_login"))
 }
 
 /// A KakaoTalk sign-in screen is open: the process shows a visible password field.
@@ -2329,36 +2608,11 @@ pub fn session_locked(session: u32) -> Option<bool> {
     }
 }
 pub fn login_required() -> bool {
-    unsafe extern "system" fn visit(child: HWND, ptr: LPARAM) -> BOOL {
-        if unsafe { IsWindowVisible(child) }.as_bool() {
-            let mut name = [0u16; 128];
-            let n = unsafe { GetClassNameW(child, &mut name) }.max(0) as usize;
-            let class = String::from_utf16_lossy(&name[..n]).to_ascii_lowercase();
-            let style = unsafe { GetWindowLongPtrW(child, GWL_STYLE) } as u32;
-            if (class == "edit" || class.starts_with("richedit")) && style & ES_PASSWORD as u32 != 0 {
-                let found = unsafe { &mut *(ptr.0 as *mut bool) };
-                *found = true;
-            }
-        }
-        BOOL(1)
-    }
-    let Ok(windows) = windows() else {
-        return false;
-    };
-    for w in windows {
-        let mut found = false;
-        unsafe {
-            let _ = EnumChildWindows(
-                Some(hwnd(w.id)),
-                Some(visit),
-                LPARAM((&mut found as *mut bool) as isize),
-            );
-        }
-        if found {
-            return true;
-        }
-    }
-    false
+    windows().is_ok_and(|windows| {
+        windows
+            .iter()
+            .any(|w| !login_fields(hwnd(w.id)).secure.is_empty())
+    })
 }
 
 /// Restrict a fallback key file to its owner (Windows DACL).

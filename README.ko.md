@@ -69,12 +69,12 @@ AI 에이전트가 내 대화를 읽을 수 있습니다. 비밀번호를 누구
 
 ## 설치
 
-하나만 고르세요. 릴리스는 [v0.1.8 페이지](../../releases/tag/v0.1.8)에 있고, 모든 파일의 체크섬은 거기 `SHA256SUMS.txt`에 있습니다.
+하나만 고르세요. 릴리스는 [v0.1.9 페이지](../../releases/tag/v0.1.9)에 있고, 모든 파일의 체크섬은 거기 `SHA256SUMS.txt`에 있습니다.
 
 | 쓰는 환경 | 설치 |
 |---|---|
-| **macOS** (Apple silicon·Intel 공용 universal 바이너리 하나) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.8/kakaocli-0.1.8-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
-| **Windows x64** | [kakaocli-0.1.8-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.8/kakaocli-0.1.8-windows-x64.zip)을 받아 `%LOCALAPPDATA%\kakaocli\`에 풉니다. 로컬 OCR용 공식 Microsoft ONNX Runtime DLL이 들어 있습니다. |
+| **macOS** (Apple silicon·Intel 공용 universal 바이너리 하나) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.9/kakaocli-0.1.9-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
+| **Windows x64** | [kakaocli-0.1.9-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.9/kakaocli-0.1.9-windows-x64.zip)을 받아 `%LOCALAPPDATA%\kakaocli\`에 풉니다. 로컬 OCR용 공식 Microsoft ONNX Runtime DLL이 들어 있습니다. |
 | **Rust가 있는 모든 OS** (Linux에서는 안드로이드 경로) | `cargo install kakaocli` (Rust 1.89+). Windows는 RapidOCR에 필요한 DLL이 들어 있는 zip을 권장합니다. |
 | **소스에서 빌드** | `cargo build --release --locked`. Windows는 MSVC C++ 빌드 도구와, exe 옆에 둘 [Microsoft.ML.OnnxRuntime 1.26.0 NuGet 패키지](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.26.0)의 `onnxruntime.dll`, `onnxruntime_providers_shared.dll`도 필요합니다(패키지 SHA-256 `50cc3772668f04b8373ad65a36793f94699bc4e818f6e691fc68f1578c38ce42`). 재배포할 때는 패키지 라이선스를 함께 넣으세요. |
 
@@ -187,7 +187,8 @@ kakaocli send --chat "Example chat" --text "Hello" --dry-run
 | 환경 | 상태 |
 |---|---|
 | macOS, Apple silicon (Mac mini M4) | 시험함: 읽기, 보내기 |
-| Windows 11 x64 노트북, 카카오톡 26.10.0.5364 | 시험함: 읽기, 보내기. 다른 카카오톡 버전은 알려진 보내기 레이아웃이 없어 **읽기 전용** |
+| Windows 11 x64 노트북, 카카오톡 26.10.0.5364 | 시험함: 읽기, 보내기 |
+| Windows 11 x64 데스크톱, 카카오톡 26.11.0.5380 | 시험함: 읽기. 보내기는 26.10과 화면 배치가 같아 켜 두었지만 실제로 보내 본 기록은 아직 없음. 다른 카카오톡 버전은 알려진 보내기 레이아웃이 없어 **읽기 전용** |
 | 안드로이드 태블릿: Galaxy Tab S8 Ultra (세로) | 시험함: chats, 읽기, 보내기 |
 | 안드로이드 태블릿: iPlay 60 (세로) | 시험함: chats. 다른 명령은 여기에 기록된 결과 없음 |
 | 안드로이드 폴더블: Galaxy Z Fold4, 카카오톡 26.10.2, kakaocli 0.1.1 | **커버 화면**(904x2316, 접힌 상태): `setup --check`, `doctor`, `status`, `chats`(8개 방), 나와의 채팅 읽기, dry-run, 가드가 걸린 나와의 채팅 보내기 1건과 다시 읽어 확인까지 통과했습니다. **메인 화면**(1812x2176): `setup --check`, `doctor`, `status`, `chats`(10개 방)와 같은 메시지를 따로 다시 읽어 확인하는 것까지 통과했고, 메인 화면에서 보내지는 않았습니다. 메인 화면은 힌지를 원격으로 펼 수 없어 안드로이드 "펼친" 폴드 상태를 임시로 덮어써서 시험했으며, **실제로 폰을 펼쳐 보는 시험은 하지 않았습니다.** |
@@ -264,7 +265,7 @@ send_burst = 3
 ## 한계
 
 - 읽기는 보이는 대화만 돌려줍니다. 시각과 보낸 사람은 `null`일 수 있고, 반복되는 같은 줄은 고유한 메시지 ID가 아닙니다.
-- Windows 보내기 레이아웃은 카카오톡 26.10.0.5364에서만 검증했고 다른 버전은 읽기 전용입니다. macOS는 버전별 프로필이 필요 없습니다.
+- Windows에서는 카카오톡 26.10.0.5364(보내기 시험함)와 26.11.0.5380(화면 배치가 같고 실제 보내기 기록은 아직 없음)에서 보낼 수 있고, 다른 버전은 읽기 전용입니다. macOS는 버전별 프로필이 필요 없습니다.
 - 작거나 대비가 낮은 글자, 스티커, 이미지 속 글자는 전사하지 않습니다.
 - 계정당 PC 로그인 하나는 카카오의 규칙입니다.
 - 보내기는 한 줄(UTF-16 4000단위 이하)입니다. PC의 전달 확인은 보이는 대화만 봅니다. macOS 화면 기록 권한이 없거나 PC 화면이 잠겨 있으면 확인하지 못하고 이유와 함께 `delivery_verified: false`를 보고합니다.
