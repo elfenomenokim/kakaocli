@@ -34,7 +34,7 @@ AI 에이전트가 내 대화를 읽을 수 있습니다. 비밀번호를 누구
 
 ## 할 수 있는 것
 
-- **터미널에서 대화방 읽기.** `kakaocli read --chat "프로젝트 팀"`은 보이는 메시지를 텍스트, JSON, JSONL 스트림으로 출력합니다. `--watch`와 `--since-last`를 쓰면 새로 온 것만 받습니다.
+- **터미널에서 대화방 읽기.** `kakaocli read --chat "프로젝트 팀"`은 보이는 메시지(Mac은 최대 8개 화면)를 텍스트, JSON, JSONL 스트림으로 출력합니다. `--watch`와 `--since-last`를 쓰면 새로 온 것만 받습니다.
 - **가드가 걸린 보내기.** 기본은 꺼짐입니다. 켜면 모든 보내기가 정확한 방에 묶이고, 속도 제한을 받고, 조금이라도 위험해 보이면 거부됩니다([안전](#안전-무엇을-건드리고-무엇을-건드리지-않나) 참고).
 - **평소 부르는 이름으로 방 찾기.** 정확한 이름, 앞부분, 일부 글자, 초성(`ㅎㄱㄷ`)으로 로컬 이름 목록에서 찾습니다. 후보가 여럿이면 멈추고 목록을 보여 줄 뿐, 받는 사람을 짐작하지 않습니다.
 - **내가 가진 기기에서 동작.** 안드로이드 폰·태블릿(adb), Mac, Windows PC 각각 독립적이고, 계정·API 키·클라우드 서비스가 필요 없습니다.
@@ -58,7 +58,7 @@ AI 에이전트가 내 대화를 읽을 수 있습니다. 비밀번호를 누구
 
 **하는 것:**
 
-- **보이는 대화만 읽습니다.** 지정한 카카오톡 창 하나의 보이는 대화뿐입니다.
+- **화면에 나오는 대화만 읽습니다.** 지정한 카카오톡 창 하나만 읽습니다. Mac에서는 그 창을 최대 8개 화면까지 올려 읽고 맨 아래로 돌아옵니다.
 - **설정에서 `send_enabled = true`로 켜기 전에는 보내지 않습니다.** `--dry-run`은 앱과 클립보드를 건드리지 않고 보낼 내용만 보여 줍니다.
 - **입력하기 전에 확인합니다.** PC: 이름을 지정한 정확한 방 창이어야 하고 입력창이 비어 있어야 하며(보내지 않은 글을 덮어쓰지 않습니다), Enter 전에 입력창의 글자를 다시 읽어 확인합니다. 안드로이드: 카카오 자체 공유 선택기에서 제목이 정확히 같은 행이어야 합니다. 모든 플랫폼에서 실행 사이에도 이어지는 속도 제한이 걸리고, PC에서는 화면이 잠겨 있으면 입력하지 않습니다.
 - **보지 못한 전달은 전달됐다고 하지 않습니다.** PC 보내기는 Enter 뒤 로컬 OCR로 방을 다시 읽고, 가장 최근의 내 말풍선이 보낸 글자와 정확히 같을 때만(2.5초 안에 확인) `delivery_verified: true`를 보고합니다. 아니면 `false`와 이유(`delivery_note`)를 보고합니다. 안드로이드 보내기는 방을 다시 읽은 뒤 `appeared`를 보고합니다. 중요하면 보낸 뒤 방을 직접 읽어 확인하세요.
@@ -69,12 +69,12 @@ AI 에이전트가 내 대화를 읽을 수 있습니다. 비밀번호를 누구
 
 ## 설치
 
-하나만 고르세요. 릴리스는 [v0.1.9 페이지](../../releases/tag/v0.1.9)에 있고, 모든 파일의 체크섬은 거기 `SHA256SUMS.txt`에 있습니다.
+하나만 고르세요. 릴리스는 [v0.1.10 페이지](../../releases/tag/v0.1.10)에 있고, 모든 파일의 체크섬은 거기 `SHA256SUMS.txt`에 있습니다.
 
 | 쓰는 환경 | 설치 |
 |---|---|
-| **macOS** (Apple silicon·Intel 공용 universal 바이너리 하나) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.9/kakaocli-0.1.9-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
-| **Windows x64** | [kakaocli-0.1.9-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.9/kakaocli-0.1.9-windows-x64.zip)을 받아 `%LOCALAPPDATA%\kakaocli\`에 풉니다. 로컬 OCR용 공식 Microsoft ONNX Runtime DLL이 들어 있습니다. |
+| **macOS** (Apple silicon·Intel 공용 universal 바이너리 하나) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.10/kakaocli-0.1.10-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
+| **Windows x64** | [kakaocli-0.1.10-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.10/kakaocli-0.1.10-windows-x64.zip)을 받아 `%LOCALAPPDATA%\kakaocli\`에 풉니다. 로컬 OCR용 공식 Microsoft ONNX Runtime DLL이 들어 있습니다. |
 | **Rust가 있는 모든 OS** (Linux에서는 안드로이드 경로) | `cargo install kakaocli` (Rust 1.89+). Windows는 RapidOCR에 필요한 DLL이 들어 있는 zip을 권장합니다. |
 | **소스에서 빌드** | `cargo build --release --locked`. Windows는 MSVC C++ 빌드 도구와, exe 옆에 둘 [Microsoft.ML.OnnxRuntime 1.26.0 NuGet 패키지](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.26.0)의 `onnxruntime.dll`, `onnxruntime_providers_shared.dll`도 필요합니다(패키지 SHA-256 `50cc3772668f04b8373ad65a36793f94699bc4e818f6e691fc68f1578c38ce42`). 재배포할 때는 패키지 라이선스를 함께 넣으세요. |
 
@@ -141,6 +141,7 @@ kakaocli send --chat "Example chat" --text "Hello" --dry-run
 | `read --chat 이름` | 보이는 메시지를 `시각 보낸사람: 내용`으로 출력(모르면 `--:--` / `?`) | ✓ | ✓ | ✓ |
 | `read --watch` | 계속 읽으며 새 메시지만 출력(`--interval`, 기본·최소 5초) | ✓ | ✓ | ✓ |
 | `read --since-last` | 그 방을 지난번에 읽은 뒤 새로 온 것만 | ✓ | ✓ | ✓ |
+| `read --since HH:MM` | 오늘 그 시각 이후 메시지만(최대 8개 화면) | ✓ | | |
 | `send --chat 이름 --text 내용` | 가드를 거쳐 한 줄 보내기(비어 있지 않은 한 줄, UTF-16 4000단위 이하, 제어 문자 없음) | ✓ | ✓ | ✓ |
 | `send --dry-run` | 보낼 내용만 보여 주고 아무것도 건드리지 않음 | ✓ | ✓ | ✓ |
 | `send --self` | 같은 공유 선택기 경로로 나와의 채팅에 보내기(`--android` 필요) | | | ✓ |
@@ -158,7 +159,7 @@ kakaocli send --chat "Example chat" --text "Hello" --dry-run
 
 **대화방 찾기.** `--chat`은 먼저 이름이 정확히 같은 방을 찾고, 다음으로 로컬 목록에서 앞부분, 일부 글자, 초성으로 찾습니다. 점수가 같은 방이 여럿이고 Jev나 Gemini Decision을 설정했다면 그쪽에 고르게 하고(익명 특징만 전달), 아니면 후보를 보여 주며 멈춥니다. PC에서 열려 있지 않은 방은 저장된 이름으로 채팅·친구 목록에서 열어 줍니다.
 
-**읽는 방법.** 안드로이드: 먼저 화면 구조(UI 트리)를 읽고, 안 될 때만 스크린샷 OCR을 씁니다. PC: 창을 한 번 캡처해 기기 안에서 글자를 인식합니다. macOS는 Apple Vision 다음 RapidOCR, Windows는 RapidOCR 다음 Windows.Media.Ocr 순서입니다. Gemini 키를 넣으면 첫 로컬 엔진이 약하게 읽은 화면만 Gemini가 읽습니다. 보낸 사람, 시각, 날짜 구분선은 메시지 내용과 따로 나눕니다.
+**읽는 방법.** 안드로이드: 먼저 화면 구조(UI 트리)를 읽고, 안 될 때만 스크린샷 OCR을 씁니다. PC: 창을 한 번(macOS는 최대 8번 이어서) 캡처해 기기 안에서 글자를 인식합니다. macOS는 Apple Vision 다음 RapidOCR, Windows는 RapidOCR 다음 Windows.Media.Ocr 순서입니다. Gemini 키를 넣으면 첫 로컬 엔진이 약하게 읽은 화면만 Gemini가 읽습니다. 보낸 사람, 시각, 날짜 구분선은 메시지 내용과 따로 나눕니다.
 
 ## 동작 원리
 
@@ -215,7 +216,7 @@ kakaocli send --chat "Example chat" --text "Hello" --dry-run
 
 **카카오 비밀번호가 필요한가요?** 아니요. 선택 기능인 PC `login` 도우미만 `keys set kakao`로 저장해 둔 아이디·비밀번호를 앱의 로그인 창에 채웁니다. 읽기와 보내기에는 필요 없습니다.
 
-**긴 대화가 일부만 보이는 이유는요?** 화면에 보이는 것을 읽기 때문입니다. 대화 기록에는 접근하지 않습니다. `--watch`와 `--since-last`는 보이는 줄을 기준으로 하며, 지난번 줄이 화면 밖으로 밀려났으면 새 글을 짐작하는 대신 오류(`anchor_found: false`)로 멈춥니다.
+**긴 대화가 일부만 보이는 이유는요?** 저장된 대화 기록이 아니라 앱 화면을 읽습니다. Mac에서는 맨 아래부터 최대 8개 화면을 거슬러 읽습니다. 두 화면은 픽셀이 겹치는 곳에서만 잇고, 겹치는 곳을 못 찾으면 `unjoined_screen`으로 멈춰 끊김 없이 이어진 최근 부분만 돌려줍니다. 지난번 읽은 줄, 오늘 날짜 구분선, 또는 `--since HH:MM`으로 지정한 시각(기기의 24시간제) 중 먼저 닿는 곳에서 멈춘 뒤 맨 아래로 돌아갑니다. `--since`만 쓰면 지난번 읽은 줄에서는 멈추지 않습니다. `--since-last`는 지난번 읽은 줄이 오늘 구분선 위에 보이면 그 줄부터 이어서, 자정 전에 온 글도 함께 보여 줍니다. `--since`나 `--since-last` 없이 읽으면 오늘 글이 없는 방이라도 최근 한 화면은 항상 보여 줍니다. JSON의 `screens_read`, `first_time`, `last_time`, `stop_reason`으로 어디까지 읽었는지 확인할 수 있습니다. Windows와 안드로이드는 기존처럼 한 화면을 읽습니다. `--watch`와 `--since-last`에서 지난 줄을 못 찾으면 새 글을 짐작하지 않고 `anchor_found: false`를 반환합니다. 이때 옵션 없이 `read`를 한 번 실행하면 그 지점부터 다시 시작합니다.
 
 **엉뚱한 방을 고르면요?** 고르는 대신 거부해야 합니다. 확인된 방이 아닌 곳으로 보내는 것은 보안 결함으로 다룹니다. [SECURITY.md](SECURITY.md)에 따라 비공개로 알려 주세요.
 
@@ -223,7 +224,7 @@ kakaocli send --chat "Example chat" --text "Hello" --dry-run
 
 **여러 기기에서 같이 쓸 수 있나요?** 됩니다. 기기마다 설치, 설정, 인덱스, `send_enabled` 스위치가 따로이고 동기화되는 것은 없습니다. 카카오는 계정당 PC 로그인을 하나만 허용하는 점을 기억하세요.
 
-**일부 줄이 빠지거나 틀리는 이유는요?** 작거나 대비가 낮은 글자, 스티커, 이미지 속 글자는 전사하지 않고 OCR이 줄을 놓칠 수도 있습니다. 판단할 수 없는 것은 추측하지 않고 표시합니다.
+**일부 줄이 빠지거나 틀리는 이유는요?** 작거나 대비가 낮은 글자, 스티커는 전사하지 않습니다. 이미지 속 글자가 메시지로 잘못 읽히거나 OCR이 줄을 놓칠 수도 있습니다. 판단할 수 없는 것은 추측하지 않고 표시합니다.
 
 **Gemini나 Jev가 있어야 하나요?** 아니요. 키 없이도 전부 동작합니다. 어려운 화면이나 모호한 방 이름에서만 도움이 됩니다.
 
@@ -264,9 +265,11 @@ send_burst = 3
 
 ## 한계
 
-- 읽기는 보이는 대화만 돌려줍니다. 시각과 보낸 사람은 `null`일 수 있고, 반복되는 같은 줄은 고유한 메시지 ID가 아닙니다.
+- 읽기는 화면에 나오는 대화만 돌려줍니다. Windows와 안드로이드는 한 화면, macOS는 최대 8개 화면입니다. 시각과 보낸 사람은 `null`일 수 있고, 반복되는 같은 줄은 고유한 메시지 ID가 아닙니다.
 - Windows에서는 카카오톡 26.10.0.5364(보내기 시험함)와 26.11.0.5380(화면 배치가 같고 실제 보내기 기록은 아직 없음)에서 보낼 수 있고, 다른 버전은 읽기 전용입니다. macOS는 버전별 프로필이 필요 없습니다.
-- 작거나 대비가 낮은 글자, 스티커, 이미지 속 글자는 전사하지 않습니다.
+- 작거나 대비가 낮은 글자와 스티커는 전사하지 않습니다. 이미지 속 글자는 제대로 읽지 못하며, macOS에서는 메시지처럼 결과에 섞일 수 있습니다.
+- macOS에서는 시각 하나에 묶인 여러 말풍선이 한 줄로 나올 수 있습니다. 서로 다른 사람이 쓴 글도 그럴 수 있습니다.
+- macOS의 여러 화면 읽기는 `--watch`, 어두운 테마, Retina 화면, 자정을 넘긴 `--since-last`에서 실제로 시험하지 않았습니다.
 - 계정당 PC 로그인 하나는 카카오의 규칙입니다.
 - 보내기는 한 줄(UTF-16 4000단위 이하)입니다. PC의 전달 확인은 보이는 대화만 봅니다. macOS 화면 기록 권한이 없거나 PC 화면이 잠겨 있으면 확인하지 못하고 이유와 함께 `delivery_verified: false`를 보고합니다.
 - macOS Intel 빌드에는 RapidOCR이 없습니다(읽기는 Apple Vision이 담당).
@@ -275,7 +278,7 @@ send_burst = 3
 
 ## 프라이버시
 
-메시지 본문과 스크린샷은 저장하지 않습니다. 증분 읽기는 해시된 채팅 키마다 마지막으로 인식한 줄의 SHA-256만 저장하고, 보내기 속도 파일은 시각 하나만 담으며, 방 인덱스는 방·친구 이름을 설정 폴더에 저장합니다. PC에서 `status`는 로그인 계정의 이름·이메일·전화번호도 설정 옆 `account.json`에 최대 7일 캐시합니다(macOS는 앱 창에서, Windows는 앱이 저장해 둔 작은 계정 목록에서 읽으며 대화 데이터가 아닙니다). 안드로이드 `status`는 안드로이드 계정 목록에서 카카오톡 계정을 읽고 저장하지 않습니다. `--refresh-account`를 쓰면 기기별 마지막 프로필 읽기를 adb 시리얼 해시를 키로 설정 옆에 최대 7일 캐시합니다. 완전 오프라인으로 쓰려면 RapidOCR 모델을 한 번 캐시하고(또는 `--no-rapidocr`), `KAKAOCLI_GEMINI_OCR=off`를 설정하고, 클라우드 판별 키를 두지 않으면 됩니다.
+메시지 본문과 스크린샷은 저장하지 않습니다. 증분 읽기는 해시된 채팅 키마다 마지막으로 인식한 줄의 SHA-256(macOS는 마지막 8줄의 SHA-256과 위치·시각)만 저장하고, 보내기 속도 파일은 시각 하나만 담으며, 방 인덱스는 방·친구 이름을 설정 폴더에 저장합니다. PC에서 `status`는 로그인 계정의 이름·이메일·전화번호도 설정 옆 `account.json`에 최대 7일 캐시합니다(macOS는 앱 창에서, Windows는 앱이 저장해 둔 작은 계정 목록에서 읽으며 대화 데이터가 아닙니다). 안드로이드 `status`는 안드로이드 계정 목록에서 카카오톡 계정을 읽고 저장하지 않습니다. `--refresh-account`를 쓰면 기기별 마지막 프로필 읽기를 adb 시리얼 해시를 키로 설정 옆에 최대 7일 캐시합니다. 완전 오프라인으로 쓰려면 RapidOCR 모델을 한 번 캐시하고(또는 `--no-rapidocr`), `KAKAOCLI_GEMINI_OCR=off`를 설정하고, 클라우드 판별 키를 두지 않으면 됩니다.
 
 ## 기여
 

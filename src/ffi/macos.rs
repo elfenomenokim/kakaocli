@@ -53,6 +53,7 @@ unsafe extern "C" {
 }
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
+    fn CFRunLoopRunInMode(mode: &CFString, seconds: f64, return_after_source: u8) -> i32;
     fn AXIsProcessTrusted() -> bool;
     fn AXUIElementCreateApplication(pid: i32) -> *mut CFType;
     fn AXUIElementCreateSystemWide() -> *mut CFType;
@@ -68,6 +69,8 @@ unsafe extern "C" {
         out: *mut *mut CFType,
     ) -> i32;
     fn AXUIElementPerformAction(element: *const CFType, name: &CFString) -> i32;
+    fn AXUIElementSetAttributeValue(element: &CFType, name: &CFString, value: &CFType) -> i32;
+    fn AXUIElementIsAttributeSettable(element: &CFType, name: &CFString, settable: &mut u8) -> i32;
     #[link_name = "AXValueGetValue"]
     fn ax_value_get_value(value: &CFType, kind: u32, out: *mut c_void) -> bool;
     fn AXValueGetTypeID() -> usize;
@@ -82,6 +85,13 @@ fn apps() -> Retained<NSArray<NSRunningApplication>> {
 }
 fn workspace() -> Retained<NSWorkspace> {
     NSWorkspace::sharedWorkspace()
+}
+/// NSWorkspace learns of a change of the front app only through the run loop, which a command
+/// line tool does not run: without this it keeps naming the app that was in front at first.
+fn refresh_front_app() {
+    unsafe {
+        CFRunLoopRunInMode(&CFString::from_str("kCFRunLoopDefaultMode"), 0.01, 0);
+    }
 }
 pub fn running() -> bool {
     apps().count() != 0
@@ -302,6 +312,14 @@ fn capture_rgb(cg: &CGImage) -> Result<RgbImage> {
     RgbImage::from_raw(width as u32, height as u32, rgb).context("invalid image buffer")
 }
 pub fn capture(w: &Window) -> Result<RgbImage> {
+    capture_window(w, true)
+}
+/// The conversation window alone. While it scrolls, KakaoTalk attaches a floating date label
+/// beside it as a child window, and a capture with that label is scaled down to fit both.
+pub fn capture_history(w: &Window) -> Result<RgbImage> {
+    capture_window(w, false)
+}
+fn capture_window(w: &Window, children: bool) -> Result<RgbImage> {
     // The lock gates input, not a permitted capture of the exact KakaoTalk window.
     ensure!(
         CGPreflightScreenCaptureAccess(),
@@ -346,6 +364,13 @@ pub fn capture(w: &Window) -> Result<RgbImage> {
                 config.setHeight((frame.size.height * scale) as usize);
                 config.setShowsCursor(false);
                 config.setIgnoreShadowsSingleWindow(true);
+                // The option exists from macOS 14.2.
+                if !children && objc2::runtime::NSObjectProtocol::respondsToSelector(
+                        &*config,
+                        objc2::sel!(setIncludeChildWindows:),
+                    ) {
+                    config.setIncludeChildWindows(false);
+                }
             }
             let filter = unsafe {
                 SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &exact)
@@ -584,8 +609,8 @@ fn ax_string(e: &CFType, key: &str) -> Option<String> {
 mod room_list;
 pub use room_list::unlock;
 pub use room_list::{
-    account, close_window, composer_point, conversation_bounds, list_index, login_click,
-    login_controls, login_fill, open_indexed,
+    HistoryScroll, account, close_window, composer_point, conversation_bounds, list_index,
+    login_click, login_controls, login_fill, open_indexed,
 };
 
 fn focus_edit(app: &CFType, w: &Window) -> Result<CFRetained<CFType>> {

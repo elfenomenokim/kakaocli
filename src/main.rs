@@ -16,6 +16,8 @@ mod android;
 mod index;
 mod keys;
 mod login;
+#[cfg(target_os = "macos")]
+mod mac_history;
 #[cfg(test)]
 mod readback_fixtures;
 // SAFETY: the two OS modules are the only FFI boundary; each `unsafe` block is
@@ -144,6 +146,9 @@ enum Verb {
         chat: String,
         #[arg(long)]
         since_last: bool,
+        /// macOS: stop at this local time today (24-hour HH:MM).
+        #[arg(long, value_parser = parse_since)]
+        since: Option<u16>,
         /// Report new messages until interrupted.
         #[arg(long)]
         watch: bool,
@@ -168,6 +173,20 @@ enum Verb {
     Start,
     Quit,
     Doctor,
+}
+
+fn parse_since(text: &str) -> std::result::Result<u16, String> {
+    if let Some((h, m)) = text.split_once(':')
+        && h.len() == 2
+        && m.len() == 2
+        && h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit())
+        && let (Ok(h), Ok(m)) = (h.parse::<u16>(), m.parse::<u16>())
+        && h < 24
+        && m < 60
+    {
+        return Ok(h * 60 + m);
+    }
+    Err("expected local time in 24-hour HH:MM format".into())
 }
 
 #[derive(Clone, Deserialize)]
@@ -409,6 +428,16 @@ fn text_out(stdout: &mut impl Write, value: &Value) -> Result<()> {
             }
         }
     }
+    if let Some(screens) = value["screens_read"].as_u64() {
+        writeln!(
+            stdout,
+            "read: {screens} screen(s), {} messages, {}–{} ({})",
+            value["count"].as_u64().unwrap_or(0),
+            value["first_time"].as_str().unwrap_or("--:--"),
+            value["last_time"].as_str().unwrap_or("--:--"),
+            value["stop_reason"].as_str().unwrap_or("unknown")
+        )?;
+    }
     if let Some(note) = value["note"].as_str() {
         writeln!(stdout, "note: {}", visible_text(note))?;
     }
@@ -635,6 +664,12 @@ fn run() -> Result<()> {
     }
     if matches!(cli.verb, Verb::Read { .. } | Verb::Doctor) {
         settings.keys = store.load();
+    }
+    if matches!(&cli.verb, Verb::Read { since: Some(_), .. }) {
+        ensure!(
+            !cli.android && cfg!(target_os = "macos"),
+            "--since is available on macOS desktop reads only"
+        );
     }
     if !cli.android {
         desktop_ready(&cli.verb)?;
@@ -974,6 +1009,10 @@ fn run() -> Result<()> {
         Verb::Read {
             chat,
             since_last,
+            #[cfg(not(target_os = "macos"))]
+                since: _,
+            #[cfg(target_os = "macos")]
+            since,
             watch,
             interval,
         } => {
@@ -1004,6 +1043,10 @@ fn run() -> Result<()> {
             loop {
                 let start = Instant::now();
                 let mut phase = BTreeMap::new();
+                #[cfg(target_os = "macos")]
+                let mut coverage = None::<(usize, &'static str, bool)>;
+                #[cfg(not(target_os = "macos"))]
+                let coverage = None::<(usize, &'static str, bool)>;
                 let sample = if let Some(d) = &adb {
                     let ret = d.read(&chat)?;
                     phase.insert("uiautomator", start.elapsed().as_millis());
@@ -1028,35 +1071,67 @@ fn run() -> Result<()> {
                     };
                     phase.insert("locate", start.elapsed().as_millis());
                     phase.extend(timing::take());
-                    let capture_start = Instant::now();
-                    let frame = native::capture(&target)?;
-                    phase.insert("capture", capture_start.elapsed().as_millis());
-                    let hash = digest(frame.as_raw());
-                    if watch && frame_hash.as_ref() == Some(&hash) {
-                        None
-                    } else {
-                        let sample = ocr::read(frame, &target, &settings, p, &mut phase)?;
-                        // No result on timeout: retry this image on the next watch sample.
-                        if !sample.0.is_empty() {
-                            frame_hash = Some(hash);
+                    #[cfg(target_os = "macos")]
+                    {
+                        mac_history::read(
+                            &target,
+                            p,
+                            &settings,
+                            &dir,
+                            &scope,
+                            resolved.as_deref().unwrap_or(&chat),
+                            since,
+                            since_last || watch,
+                            watch,
+                            &mut frame_hash,
+                            &mut phase,
+                        )?
+                        .map(|sample| {
+                            coverage = Some((sample.screens, sample.stop, sample.anchor_found));
+                            (sample.rows, native::OCR_NAME, sample.note)
+                        })
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let capture_start = Instant::now();
+                        let frame = native::capture(&target)?;
+                        phase.insert("capture", capture_start.elapsed().as_millis());
+                        let hash = digest(frame.as_raw());
+                        if watch && frame_hash.as_ref() == Some(&hash) {
+                            None
+                        } else {
+                            let sample = ocr::read(frame, &target, &settings, p, &mut phase)?;
+                            // No result on timeout: retry this image on the next watch sample.
+                            if !sample.0.is_empty() {
+                                frame_hash = Some(hash);
+                            }
+                            Some(sample)
                         }
-                        Some(sample)
                     }
                 };
                 if let Some((mut rows, provider, note)) = sample {
-                    let mut anchor_found = true;
+                    let mut anchor_found = coverage.is_none_or(|(_, _, found)| found);
                     let chat = resolved.as_deref().unwrap_or(&chat);
-                    if since_last || watch {
+                    if coverage.is_none() && (since_last || watch) {
                         (rows, anchor_found) = snapshot_new(&dir, &scope, chat, rows)?;
                     }
+                    let missed_cursor = (since_last || watch) && !anchor_found;
                     if first
                         || !rows.is_empty()
-                        || !anchor_found
+                        || missed_cursor
                         || (note.is_some() && note != last_note)
                     {
                         phase.insert("total", start.elapsed().as_millis());
                         let mut value = json!({"chat": chat, "platform": platform, "provider": provider,
                             "messages": rows, "count": rows.len(), "timing_ms": phase, "anchor_found": anchor_found});
+                        if let Some((screens, stop, _)) = coverage {
+                            value["screens_read"] = json!(screens);
+                            value["first_time"] =
+                                json!(rows.iter().find_map(|r| r.time.as_deref()));
+                            value["last_time"] =
+                                json!(rows.iter().rev().find_map(|r| r.time.as_deref()));
+                            value["stop_reason"] = json!(stop);
+                        }
                         if let Some(note) = note {
                             value["note"] = json!(note);
                         }
@@ -1065,7 +1140,7 @@ fn run() -> Result<()> {
                             value["room_match"] = json!(source);
                         }
                         out(watch_fmt, &value)?;
-                        if !anchor_found {
+                        if missed_cursor {
                             bail!(
                                 "previous line is not visible; no new messages emitted and cursor unchanged"
                             );

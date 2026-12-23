@@ -78,6 +78,15 @@ fn matching_window(ax: &CFType, w: &Window) -> Option<CFRetained<CFType>> {
             })
     })
 }
+/// A room window by its title and place, or by its title alone when it moved since it was listed.
+fn room_window(ax: &CFType, w: &Window) -> Option<CFRetained<CFType>> {
+    matching_window(ax, w).or_else(|| {
+        let mut same = children(ax, "AXWindows")
+            .into_iter()
+            .filter(|e| ax_string(e, "AXTitle").as_deref() == Some(w.title.as_str()));
+        same.next().filter(|_| same.next().is_none())
+    })
+}
 fn app_ax(main: &Window) -> Result<CFRetained<CFType>> {
     ensure!(
         unsafe { AXIsProcessTrusted() },
@@ -91,6 +100,7 @@ fn app_ax(main: &Window) -> Result<CFRetained<CFType>> {
     }
 }
 fn focused(ax: &CFType, main: &CFType, pid: i32) -> Result<()> {
+    refresh_front_app();
     ensure!(
         is_unlocked() == Some(true)
             && workspace()
@@ -117,11 +127,19 @@ fn raise(ax: &CFType, main: &CFType, pid: i32, idle: u64) -> Result<Foreground> 
         unsafe { AXUIElementPerformAction(main, &CFString::from_str("AXRaise")) } == 0,
         "could not raise KakaoTalk main window"
     );
-    for _ in 0..10 {
+    for _ in 0..25 {
         if focused(ax, main, pid).is_ok() {
             return Ok(previous);
         }
         sleep(Duration::from_millis(40));
+        // Coming from another app, KakaoTalk activates with the room window it last had in
+        // front, after the raise above; the main window has to be raised again then.
+        if workspace()
+            .frontmostApplication()
+            .is_some_and(|a| a.processIdentifier() == pid)
+        {
+            let _ = unsafe { AXUIElementPerformAction(main, &CFString::from_str("AXRaise")) };
+        }
     }
     focused(ax, main, pid)?;
     Ok(previous)
@@ -586,6 +604,185 @@ pub fn conversation_bounds(window: &Window) -> Option<(u32, u32, bool)> {
     ))
 }
 
+pub struct HistoryScroll {
+    viewport: CFRetained<CFType>,
+    list: CFRetained<CFType>,
+    bar: CFRetained<CFType>,
+    restore_needed: bool,
+}
+
+impl HistoryScroll {
+    pub fn new(window: &Window) -> Option<Self> {
+        let app = app_ax(window).ok()?;
+        let win = room_window(&app, window)?;
+        let (viewport, list) = table(&win)?;
+        let bar = ax_get(&viewport, "AXVerticalScrollBar")?;
+        let scroll = Self {
+            viewport,
+            list,
+            bar,
+            restore_needed: false,
+        };
+        scroll.position()?;
+        Some(scroll)
+    }
+
+    fn position(&self) -> Option<f64> {
+        ax_get(&self.bar, "AXValue")?
+            .downcast::<CFNumber>()
+            .ok()?
+            .as_f64()
+            .filter(|v| (0.0..=1.0).contains(v))
+    }
+
+    /// Points of conversation hidden above the view, and below it.
+    pub fn hidden(&self) -> Option<(f64, f64)> {
+        let span = ax_rect(&self.list)?.size.height - ax_rect(&self.viewport)?.size.height;
+        let position = self.position()?;
+        (span > 0.0).then_some((position * span, (1.0 - position) * span))
+    }
+
+    fn set(&self, position: f64) -> Result<()> {
+        navigation_guard(0)?;
+        let value = CFNumber::new_f64(position);
+        // The scrollbar belongs to the verified room's AXScrollArea, not to the focused app.
+        ensure!(
+            unsafe {
+                AXUIElementSetAttributeValue(&self.bar, &CFString::from_str("AXValue"), &value)
+            } == 0,
+            "could not move the conversation scrollbar"
+        );
+        Ok(())
+    }
+
+    /// A room with unread messages opens at the first unread one, and each time the end is
+    /// reached KakaoTalk adds the next 50 rows below it. The bottom counts once it stays.
+    fn bottom(&self) -> Result<()> {
+        let at_end = || self.position().is_some_and(|p| p >= 1.0 - 1e-6);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            self.set(1.0)?;
+            if (0..8).all(|_| {
+                sleep(Duration::from_millis(50));
+                at_end()
+            }) {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("conversation scrollbar did not reach the bottom")
+    }
+
+    pub fn begin(&mut self) -> Result<()> {
+        // Establish that the exact scrollbar supports restoration before moving it.
+        navigation_guard(0)?;
+        let mut settable = 0;
+        // AX's Darwin Boolean out parameter is one byte.
+        ensure!(
+            unsafe {
+                AXUIElementIsAttributeSettable(
+                    &self.bar,
+                    &CFString::from_str("AXValue"),
+                    &mut settable,
+                )
+            } == 0
+                && settable != 0,
+            "conversation scrollbar is not writable"
+        );
+        self.bottom()
+    }
+
+    /// Scroll toward older messages by about `step` points; false at the top of the room.
+    pub fn page_up(&mut self, step: f64) -> Result<bool> {
+        let (above, below) = self
+            .hidden()
+            .context("conversation scrollbar disappeared")?;
+        if above < 1.0 {
+            return Ok(false);
+        }
+        self.restore_needed = true;
+        // Whole points keep the text rows of two captures on the same pixel grid.
+        self.set((above - step).max(0.0).round() / (above + below))?;
+        sleep(Duration::from_millis(280));
+        // Older rows may load above and change the ratio; the distance to the end still grows.
+        ensure!(
+            self.hidden().is_some_and(|(_, now)| now > below + 1.0),
+            "conversation did not scroll up"
+        );
+        Ok(true)
+    }
+
+    /// Return part of the last step, so the view shares more rows with the newer one.
+    pub fn page_back(&mut self, step: f64) -> Result<()> {
+        let (above, below) = self
+            .hidden()
+            .context("conversation scrollbar disappeared")?;
+        self.set((above + step.min(below)).round() / (above + below))?;
+        sleep(Duration::from_millis(280));
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        if self.restore_needed {
+            self.bottom()?;
+            self.restore_needed = false;
+        }
+        Ok(())
+    }
+
+    pub fn media(&self) -> Vec<(&'static str, CGRect)> {
+        fn collect(
+            e: &CFType,
+            bounds: CGRect,
+            depth: usize,
+            out: &mut Vec<(&'static str, CGRect)>,
+        ) {
+            if let Some(r) = ax_rect(e)
+                && r.origin.y < bounds.origin.y + bounds.size.height
+                && r.origin.y + r.size.height > bounds.origin.y
+                && (role(e, "AXImage") || role(e, "AXButton"))
+                && let Some(kind) = ["AXDescription", "AXTitle", "AXHelp"]
+                    .into_iter()
+                    .filter_map(|key| ax_string(e, key))
+                    .find_map(|s| crate::ocr::media_label(&s))
+            {
+                out.push((kind, r));
+                return;
+            }
+            if depth > 0 {
+                for child in children(e, "AXChildren") {
+                    collect(&child, bounds, depth - 1, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(viewport) = ax_rect(&self.viewport) {
+            let visible = children(&self.list, "AXVisibleRows");
+            let visible = if visible.is_empty() {
+                rows(&self.list)
+            } else {
+                visible
+            };
+            for row in visible {
+                if ax_rect(&row).is_some_and(|r| {
+                    r.origin.y < viewport.origin.y + viewport.size.height
+                        && r.origin.y + r.size.height > viewport.origin.y
+                }) {
+                    collect(&row, viewport, 4, &mut out);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Drop for HistoryScroll {
+    fn drop(&mut self) {
+        if self.restore_needed {
+            let _ = self.bottom();
+        }
+    }
+}
+
 fn row_controls(row: &CFType) -> Vec<CFRetained<CFType>> {
     let items = children(row, "AXChildren");
     if let Some(cell) = items.iter().find(|e| role(e, "AXCell")) {
@@ -848,7 +1045,7 @@ fn scan(win: &CFType, which: Pane, rooms: &mut Vec<Room>, views: &mut Vec<Pane>)
 /// presses only the exact window's close button and leaves KakaoTalk running.
 pub fn close_window(w: &Window) -> Result<()> {
     let ax = app_ax(w)?;
-    let win = matching_window(&ax, w).context("the conversation window is already gone")?;
+    let win = room_window(&ax, w).context("the conversation window is already gone")?;
     let button =
         ax_get(&win, "AXCloseButton").context("the conversation window exposes no close button")?;
     ensure!(
@@ -927,6 +1124,28 @@ fn reset_search_in_background(win: &CFType, field: &CFType) -> Result<()> {
     Ok(())
 }
 
+/// The room window a double click opens. A busy Mac can take over a second to show it, and it
+/// may still move then: wait until its history is exposed and its place is the same twice.
+fn opened_room(p: &Profile, name: &str) -> Result<Option<Window>> {
+    let start = std::time::Instant::now();
+    let mut last = None::<Window>;
+    while start.elapsed() < Duration::from_secs(4) {
+        let room = windows()?
+            .into_iter()
+            .find(|w| w.front && exact_room(p, name, w, true));
+        if let (Some(room), Some(before)) = (&room, &last)
+            && room.id == before.id
+            && room.rect == before.rect
+            && conversation_bounds(room).is_some()
+        {
+            return Ok(Some(room.clone()));
+        }
+        last = room.or(last);
+        sleep(Duration::from_millis(55));
+    }
+    Ok(last)
+}
+
 fn open_in_lists(
     ax: &CFType,
     win: &CFType,
@@ -964,15 +1183,8 @@ fn open_in_lists(
                 && ax_rect(&visible[0]).is_some_and(|r| in_rect(center(r), viewport))
             {
                 click(ax, win, pid, &visible[0], 2, viewport)?;
-                for attempt in 0..10 {
-                    if let Some(room) = windows()?
-                        .into_iter()
-                        .find(|w| w.front && exact_room(p, &target.name, w, true))
-                        && (conversation_bounds(&room).is_some() || attempt == 9)
-                    {
-                        return Ok(room);
-                    }
-                    sleep(Duration::from_millis(55));
+                if let Some(room) = opened_room(p, &target.name)? {
+                    return Ok(room);
                 }
             }
         }
@@ -997,17 +1209,8 @@ fn open_in_lists(
                     .filter(|r| ax_rect(r).is_some_and(|r| in_rect(center(r), viewport)))
                 {
                     click(ax, win, pid, row, 2, viewport)?;
-                    for attempt in 0..10 {
-                        if let Some(room) = windows()?
-                            .into_iter()
-                            .find(|w| w.front && exact_room(p, &target.name, w, true))
-                        {
-                            // The OS reports a new room before KakaoTalk exposes its history and notice.
-                            if conversation_bounds(&room).is_some() || attempt == 9 {
-                                return Ok(room);
-                            }
-                        }
-                        sleep(Duration::from_millis(55));
+                    if let Some(room) = opened_room(p, &target.name)? {
+                        return Ok(room);
                     }
                     anyhow::bail!(
                         "KakaoTalk did not open an exact conversation window; no message was entered"

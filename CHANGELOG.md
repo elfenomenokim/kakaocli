@@ -6,6 +6,30 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-24
+
+### Changed
+
+- macOS `read` stitches up to eight overlapping views of the exact room using on-device OCR,
+  stops at the cursor or today's cutoff, and restores the bottom. Recognized photos and stickers
+  appear as placeholders. Output includes the number of screens read, the first and last times,
+  and the stop reason. Windows and Android still read one view.
+- macOS joins two views by comparing their pixels, with the scrollbar distance as a hint, and
+  groups the text of all views once. Without a match it stops with `unjoined_screen`. The unread
+  count, reply and reaction marks and lettering in profile pictures are left out of the text.
+- macOS `--since-last` and `--watch` remember the last eight lines (hashes, positions and times, no text)
+  instead of one row, so a new time stamp, reaction or scroll position does not lose the place. A
+  position saved by an older version is not recognized: the first `--since-last` reports
+  `anchor_found: false` and changes nothing, and a plain `read` stores a new one.
+
+### Fixed
+
+- macOS opened a room only while KakaoTalk was already in front; from another app it ended with
+  "KakaoTalk main window is not the active window". The previous app now also comes back.
+- macOS waits up to four seconds for a room window to appear and settle. A slow one ended with the
+  same error or with `scroll_unavailable`, and the room stayed open.
+- A floating date label beside a scrolling conversation no longer shrinks the macOS capture.
+
 ## [0.1.9] - 2026-12-21
 
 ### Fixed

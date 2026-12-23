@@ -34,6 +34,7 @@
     ".github/workflows/claude.yml",
     ".github/workflows/tests.yml",
     "src/main.rs",
+    "src/mac_history.rs",
     "src/account.rs",
     "src/android.rs",
     "src/index.rs",
