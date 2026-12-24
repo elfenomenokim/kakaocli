@@ -115,8 +115,8 @@ function Intro({p, t, ko}: Locale & {p: Palette; t: number}) {
 
 function Guards({p, t, ko}: Locale & {p: Palette; t: number}) {
   const cols = ko
-    ? [['안드로이드 공유 화면', '보낼 채팅방 확인', '카카오톡 공유 화면에서 이름이 정확히 일치하는 ‘나와의 채팅’을 고릅니다.'], ['PC 메시지 입력창', '작성 중이면 중단', '채팅방이 맞고 입력창이 비어 있을 때만 글을 넣습니다. --draft는 전송 전에 멈춥니다.']]
-    : [['ANDROID PICKER', 'Match the exact room', 'The app’s share picker selects the self chat by title.'], ['DESKTOP COMPOSER', 'Stop if there’s a draft', 'Match the room and verify an empty composer. --draft stops before sending.']];
+    ? [['안드로이드 공유 화면', '보낼 채팅방 확인', '카카오톡 공유 화면에서 이름이 정확히 일치하는 ‘나와의 채팅’을 고릅니다.'], ['PC 메시지 입력창', '작성 중이면 중단', '채팅방이 맞고 입력창이 비어 있을 때만 글을 넣습니다. -\u2060-\u2060draft는 전송 전에 멈춥니다.']]
+    : [['ANDROID PICKER', 'Match the exact room', 'The app’s share picker selects the self chat by title.'], ['DESKTOP COMPOSER', 'Stop if there’s a draft', 'Match the room and verify an empty composer. -\u2060-\u2060draft stops before sending.']];
   return <>
     <Head p={p} title={ko ? '보내기 전에 확인' : 'Check before sending'} note={ko ? '전송은 기본으로 꺼져 있습니다. 기기마다 확인 방식이 다릅니다.' : 'Send is off by default. The guards differ by platform.'} />
     <div style={{display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 22, marginTop: 33}}>{cols.map(([tag, head, body], i) => <div key={tag} style={{background: p.paper, border: `1px solid ${p.line}`, borderRadius: 18, padding: '26px 25px', minHeight: 153, opacity: interpolate(t, [i * 0.17, 0.22 + i * 0.17], [0, 1], clamp)}}>
