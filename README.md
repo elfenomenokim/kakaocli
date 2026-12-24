@@ -315,7 +315,7 @@ Environment: `KAKAOTALK_ID` / `KAKAOTALK_PASSWORD` (login), `GEMINI_API_KEY`, `G
 
 - Reads return only the newest part of a room. Times and senders can be `null`; repeated identical lines carry no ID to tell them apart.
 - One desktop sign-in per account is Kakao's rule, not ours.
-- A send is one line (4000 UTF-16 units at most). A desktop read-back sees only the visible conversation; without Screen Recording (macOS) or on a locked desktop it cannot verify and reports `delivery_verified: false` with the reason.
+- A send is one line (4000 UTF-16 units at most). A desktop read-back sees only the visible conversation; without Screen Recording (macOS) or on a locked desktop it cannot verify and reports `delivery_verified: false` with the reason. On Windows it can also be `false` for a message that did arrive, because OCR misread it: run `read` before you send again.
 
 **macOS**
 
