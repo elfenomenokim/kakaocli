@@ -6,6 +6,47 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-24
+
+### Changed
+
+- Windows `read` takes the exact text, sender and time of the messages from KakaoTalk's own copy of
+  the room instead of recognizing a screenshot, also when the room is covered or minimized. It covers
+  up to eight screens or 60 rows and loads older messages only when it needs them. `provider` is
+  `kakaotalk-copy`. The text you had on the clipboard is put back; a clipboard with anything but text
+  is left alone.
+- With KakaoTalk in front, the copy goes into the first gap of 0.3 s between your keys. The cursor
+  stays in the message field, and an unsent draft or a Hangul letter being composed is not touched.
+- When the copy is not possible (keys that keep coming for 2 s, a picture on the clipboard, an
+  unknown form), one screen is read by OCR and `note` gives the reason. `--watch` waits for its next
+  round instead of using OCR while you type.
+- `--since HH:MM` works on Windows, and the Windows read position is the same as on macOS: a hash for
+  each of the last eight messages. A position saved by 0.1.11 or older is not recognized until a plain
+  `read` stores a new one.
+- `--watch` on Windows copies only when the picture of the room changed.
+
+### Fixed
+
+- Windows: `login` and `send` put your own clipboard text back. In every version up to 0.1.11 the
+  password of a `login`, or the text of a `send`, stayed on the clipboard afterwards. If you used
+  `login` on Windows, copy something else or clear the clipboard once.
+- macOS `login` no longer refuses a clipboard that only mirrors another Apple device (Universal
+  Clipboard).
+- Windows: an OLE object whose program is gone, with nothing left to read, no longer counts as
+  clipboard content: `login`, `send` and the copying `read` go on.
+- Windows: when two rooms have the same name, for example your self chat and an open chat, `send` and
+  `read` open neither and say so. The room that was searched first was opened before. `send` into a room
+  that is not open also stops when it cannot read the whole search; `read` then opens the first result
+  and says so in `note`.
+- Windows: `send` works while another app is in front. It stopped before typing.
+- Windows: a room under the Open Chat tab is found by its full name, and the tab that was shown before
+  comes back.
+- Windows: a room is searched in the shown Chats tab. From the Friends tab, your own profile name could
+  pass for the search result, and the first room of the chat list was opened instead (it was not read).
+- Windows: the first search result is recognized in a wide main window and with misread letters.
+- Windows: a room that was already open stays open after a read by a self-chat name or an indexed
+  name, and closing a room no longer leaves KakaoTalk in front of the window you were using.
+
 ## [0.1.11] - 2026-12-24
 
 ### Changed

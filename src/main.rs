@@ -16,8 +16,12 @@ mod android;
 mod index;
 mod keys;
 mod login;
+#[cfg(any(target_os = "macos", windows, test))]
+mod history;
 #[cfg(target_os = "macos")]
 mod mac_history;
+#[cfg(any(windows, test))]
+mod win_history;
 #[cfg(test)]
 mod readback_fixtures;
 // SAFETY: the two OS modules are the only FFI boundary; each `unsafe` block is
@@ -146,7 +150,7 @@ enum Verb {
         chat: String,
         #[arg(long)]
         since_last: bool,
-        /// macOS: stop at this local time today (24-hour HH:MM).
+        /// macOS and Windows: stop at this local time today (24-hour HH:MM).
         #[arg(long, value_parser = parse_since)]
         since: Option<u16>,
         /// Report new messages until interrupted.
@@ -667,8 +671,8 @@ fn run() -> Result<()> {
     }
     if matches!(&cli.verb, Verb::Read { since: Some(_), .. }) {
         ensure!(
-            !cli.android && cfg!(target_os = "macos"),
-            "--since is available on macOS desktop reads only"
+            !cli.android && cfg!(any(target_os = "macos", windows)),
+            "--since is available on macOS and Windows desktop reads only"
         );
     }
     if !cli.android {
@@ -1009,9 +1013,9 @@ fn run() -> Result<()> {
         Verb::Read {
             chat,
             since_last,
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", windows)))]
                 since: _,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             since,
             watch,
             interval,
@@ -1035,32 +1039,31 @@ fn run() -> Result<()> {
             // A room this invocation opened for the read is closed again afterwards, also
             // when the read fails; a window the person already had open is left alone.
             let mut opened_here = CloseOnDrop(None);
-            // The local OCR models load while the room is found (Windows reads RapidOCR first).
-            #[cfg(windows)]
-            if adb.is_none() {
-                rapidocr::warm(&settings);
-            }
             loop {
                 let start = Instant::now();
                 let mut phase = BTreeMap::new();
-                #[cfg(target_os = "macos")]
+                #[cfg_attr(not(any(target_os = "macos", windows)), allow(unused_mut))]
                 let mut coverage = None::<(usize, &'static str, bool)>;
-                #[cfg(not(target_os = "macos"))]
-                let coverage = None::<(usize, &'static str, bool)>;
-                #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                #[cfg_attr(not(any(target_os = "macos", windows)), allow(unused_mut))]
                 let mut scope = scope.clone();
+                #[cfg_attr(not(windows), allow(unused_mut))]
+                let mut busy = false;
                 let sample = if let Some(d) = &adb {
                     let ret = d.read(&chat)?;
                     phase.insert("uiautomator", start.elapsed().as_millis());
                     Some((ret, "android-uiautomator", None))
                 } else {
                     let target = if let Some(title) = &resolved {
-                        read_target(p, &settings, title, native::windows()?)?
+                        #[cfg_attr(not(windows), allow(unused_mut))]
+                        let mut open = native::windows()?;
+                        #[cfg(windows)]
+                        open.extend(native::minimized());
+                        read_target(p, &settings, title, open)?
                     } else {
                         let (window, route, source) =
                             index::resolve(p, &settings, index_dir, &chat, idle, true)?;
-                        // `open_exact` means the room was already open before this run.
-                        if route != "open_exact" {
+                        // An `open_` route means the room was already open before this run.
+                        if !route.starts_with("open_") {
                             opened_here.0 = Some(window.clone());
                             // Windows 26.11 shows a just-opened room blank for a moment; a
                             // capture then read no text at all (2026-12-19).
@@ -1088,16 +1091,71 @@ fn run() -> Result<()> {
                         coverage = Some((sample.screens, sample.stop, sample.anchor_found));
                         (sample.rows, mac_history::PROVIDER, sample.note)
                     });
-                    #[cfg(not(target_os = "macos"))]
+                    // The picture tells whether anything is new; a minimized room has none.
+                    #[cfg(windows)]
+                    let seen = watch
+                        .then(|| native::capture(&target).ok())
+                        .flatten()
+                        .map(|frame| digest(frame.as_raw()));
+                    #[cfg(windows)]
+                    let unchanged = seen.is_some() && seen == frame_hash;
+                    #[cfg(windows)]
+                    let own = if room_route.is_some_and(|(_, source)| source == "self") {
+                        Some(target.title.clone())
+                    } else {
+                        index::Index::own_name(index_dir)
+                    };
+                    #[cfg(windows)]
+                    let mut reason = None;
+                    #[cfg(windows)]
+                    let by_text = if unchanged {
+                        None
+                    } else {
+                        match win_history::read(
+                            &target,
+                            own.as_deref(),
+                            &dir,
+                            &scope,
+                            resolved.as_deref().unwrap_or(&chat),
+                            since,
+                            since_last || watch,
+                            first && opened_here.0.is_some(),
+                            &mut phase,
+                        )? {
+                            Ok(sample) => {
+                                frame_hash = seen;
+                                coverage = Some((sample.screens, sample.stop, sample.anchor_found));
+                                Some((sample.rows, win_history::PROVIDER, sample.note))
+                            }
+                            // The person is typing: the next round reads the same picture again.
+                            Err(native::TYPING) if watch => {
+                                busy = true;
+                                None
+                            }
+                            Err(why) => {
+                                reason = Some(why);
+                                rapidocr::warm(&settings);
+                                None
+                            }
+                        }
+                    };
+                    #[cfg(not(any(target_os = "macos", windows)))]
                     let by_text = None;
-                    if by_text.is_some() {
+                    #[cfg(not(windows))]
+                    let unchanged = false;
+                    if by_text.is_some() || unchanged || busy {
                         by_text
                     } else {
+                        // OCR needs a picture: a minimized room is shown behind the others for it.
+                        #[cfg(windows)]
+                        let shown = native::Shown::new(&target);
+                        #[cfg(windows)]
+                        let target = shown.as_ref().map_or(&target, |(_, window)| window).clone();
                         let capture_start = Instant::now();
                         let frame = native::capture(&target)?;
                         phase.insert("capture", capture_start.elapsed().as_millis());
                         let hash = digest(frame.as_raw());
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", windows))]
                         scope.push_str(":screen"); // Its cursor is another kind of hash.
                         if watch && frame_hash.as_ref() == Some(&hash) {
                             None
@@ -1110,10 +1168,17 @@ fn run() -> Result<()> {
                             }
                             #[cfg(target_os = "macos")]
                             sample.2.get_or_insert(mac_history::SCREEN_NOTE);
+                            #[cfg(windows)]
+                            if let Some(why) = reason {
+                                sample.2.get_or_insert(why);
+                            }
                             Some(sample)
                         }
                     }
                 };
+                #[cfg(windows)]
+                let sample = sample
+                    .map(|(rows, by, note)| (rows, by, note.or_else(native::unchecked_note)));
                 if let Some((mut rows, provider, note)) = sample {
                     let mut anchor_found = coverage.is_none_or(|(_, _, found)| found);
                     let chat = resolved.as_deref().unwrap_or(&chat);
@@ -1153,7 +1218,7 @@ fn run() -> Result<()> {
                     }
                     last_note = note;
                 }
-                first = false;
+                first &= busy;
                 if !watch {
                     break;
                 }
@@ -1190,6 +1255,11 @@ fn run() -> Result<()> {
                     ensure!(
                         exact.next().is_none(),
                         "multiple windows have that exact title; refusing to send"
+                    );
+                    #[cfg(windows)]
+                    ensure!(
+                        !native::minimized().iter().any(|w| exact_room(p, &chat, w, false)),
+                        native::SAME_NAME
                     );
                     w
                 }

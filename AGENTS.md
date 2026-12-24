@@ -45,7 +45,9 @@ mix). Nothing here needs the person except the steps listed as theirs.
 - `src/macos.rs` + `src/macos/room_list.rs`: macOS capture, Vision OCR, Accessibility.
 - `src/windows.rs`: Windows capture, WinOCR, clipboard-verified send.
 - `src/android.rs`: adb UI-automation read and share-picker send.
-- `src/mac_history.rs`: macOS reads from the Accessibility rows, extent and read position.
+- `src/history.rs`: rows, dates, extent and read position shared by the macOS and Windows reads.
+- `src/mac_history.rs`: macOS reads from the Accessibility rows.
+- `src/win_history.rs`: Windows reads from KakaoTalk's own copy of a room, and its parser.
 - `src/ocr.rs`, `src/rapidocr.rs`, `src/rapidocr/db.rs`: OCR routing and local PP-OCR.
 - `src/provider.rs`, `src/keys.rs`: optional cloud providers and credential storage.
 - `src/index.rs`, `src/login.rs`, `src/account.rs`: room index, sign-in, account detection.
@@ -76,8 +78,12 @@ x64 with the pinned ONNX Runtime DLLs) and their SHA-256 manifests.
   change nothing.
 - Opening a room that is not open yet tries window messages first (no pointer, no activation),
   then the older short foreground click, and restores the previous window and pointer.
-- Reads return only the conversation in the named window (one view; on macOS the rows KakaoTalk
-  has loaded there, up to eight screens or 60 rows); no history files, no protocol, no servers.
+- Reads return only the conversation in the named window (one view; on macOS and Windows
+  the rows KakaoTalk has loaded there, up to eight screens or 60 rows); no history files, no protocol, no servers.
+- A Windows read posts Ctrl+A and Ctrl+C to the message list only. It posts nothing when the key
+  state of KakaoTalk's thread cannot be set, when the clipboard holds more than text, or when
+  keys keep coming for 2 s in KakaoTalk (it waits for a gap of 0.3 s); then OCR reads the room. It
+  never moves the focus: that ends a Hangul composition. The clipboard text goes back at once.
 - A send requires `send_enabled = true`, the rate slot, and a verified paste/readback.
 - Keys live in the OS credential store or a `0600`/owner-ACL file; logs and `doctor`
   report sources, never values. Only anonymous match features or bubble geometry may

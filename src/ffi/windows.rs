@@ -21,7 +21,7 @@ use windows::Win32::{
     System::{
         DataExchange::*, Diagnostics::ToolHelp::*, Memory::*, Registry::*,
         RemoteDesktop::ProcessIdToSessionId, StationsAndDesktops::*,
-        SystemInformation::GetTickCount, Threading::*, WinRT::*,
+        SystemInformation::{GetLocalTime, GetTickCount}, Threading::*, WinRT::*,
     },
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
@@ -129,6 +129,52 @@ pub fn windows() -> Result<Vec<Window>> {
 }
 pub fn login_windows() -> Result<Vec<Window>> {
     enumerate_windows(true)
+}
+/// The minimized KakaoTalk windows, which `windows` leaves out: only a copy reads them as they are.
+pub fn minimized() -> Vec<Window> {
+    unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
+        if unsafe { IsIconic(h).as_bool() && IsWindowVisible(h).as_bool() } {
+            unsafe { &mut *(data.0 as *mut Vec<HWND>) }.push(h);
+        }
+        BOOL(1)
+    }
+    let pids = app_pids().unwrap_or_default();
+    let mut found = Vec::<HWND>::new();
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM(&mut found as *mut _ as isize));
+    }
+    let window = |h: HWND| {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        let (id, title) = (h.0 as usize, window_title(h));
+        pids.contains(&pid).then_some(Window { id, pid, title, rect: [0; 4], front: false })
+    };
+    found.into_iter().filter_map(window).filter(|w| !w.title.is_empty()).collect()
+}
+/// A minimized room shown behind every other window for one capture, without activating it.
+pub struct Shown(HWND);
+impl Shown {
+    pub fn new(w: &Window) -> Option<(Self, Window)> {
+        let h = same_window(w).ok()?;
+        if !unsafe { IsIconic(h) }.as_bool() {
+            return None;
+        }
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        let shown = Self(h);
+        std::thread::sleep(Duration::from_millis(150));
+        let now = windows().ok()?.into_iter().find(|now| now.id == w.id)?;
+        Some((shown, now))
+    }
+}
+impl Drop for Shown {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ShowWindow(self.0, SW_SHOWMINNOACTIVE);
+        }
+    }
 }
 fn enumerate_windows(include_untitled: bool) -> Result<Vec<Window>> {
     struct State {
@@ -300,11 +346,16 @@ pub fn close_window(w: &Window) -> Result<()> {
     let Ok(h) = checked_window(w) else {
         return Ok(());
     };
+    let person = foreground_window();
     unsafe {
         PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0))?;
     }
     for _ in 0..20 {
         if !windows().is_ok_and(|all| all.iter().any(|open| open.id == w.id)) {
+            // KakaoTalk puts its main window in front when a room closes.
+            if let Some(id) = person {
+                restore_foreground(id);
+            }
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(60));
@@ -395,6 +446,15 @@ pub fn guard(_min_idle: u64) -> Result<()> {
     Ok(())
 }
 fn checked_window(w: &Window) -> Result<HWND> {
+    let h = same_window(w)?;
+    ensure!(
+        !unsafe { IsIconic(h).as_bool() },
+        "restore the minimized chat window first"
+    );
+    Ok(h)
+}
+/// The window `w` still names, minimized or not.
+fn same_window(w: &Window) -> Result<HWND> {
     let h = hwnd(w.id);
     let mut pid = 0;
     unsafe {
@@ -403,10 +463,6 @@ fn checked_window(w: &Window) -> Result<HWND> {
     ensure!(
         pid == w.pid && pid != 0 && window_title(h) == w.title,
         "the exact KakaoTalk window is no longer available"
-    );
-    ensure!(
-        !unsafe { IsIconic(h).as_bool() },
-        "restore the minimized chat window first"
     );
     Ok(h)
 }
@@ -685,6 +741,16 @@ impl ClipboardOpen {
         }
         Ok(Self)
     }
+    /// Another program holds the clipboard for a moment after every change of it.
+    fn wait(owner: HWND) -> Result<Self> {
+        for _ in 0..200 {
+            if let Ok(open) = Self::open(owner) {
+                return Ok(open);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Self::open(owner)
+    }
 }
 impl Drop for ClipboardOpen {
     fn drop(&mut self) {
@@ -696,7 +762,8 @@ impl Drop for ClipboardOpen {
 struct Clipboard {
     owner: HWND,
     original: Vec<(u32, Vec<u8>)>,
-    installed: Option<u32>,
+    /// Our text went onto the clipboard and has to come off again.
+    installed: bool,
 }
 impl Clipboard {
     fn new() -> Result<Self> {
@@ -719,11 +786,12 @@ impl Clipboard {
         Ok(Self {
             owner,
             original: vec![],
-            installed: None,
+            installed: false,
         })
     }
-    fn install(&mut self, text: &str) -> Result<()> {
-        let _open = ClipboardOpen::open(self.owner)?;
+    /// Keep what is on the opened clipboard. Only plain text can be put back exactly, and
+    /// the `also` named formats a browser adds to it; anything else is refused.
+    fn save(&mut self, also: &[&str]) -> Result<()> {
         let mut format = 0;
         let history = unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
         let cloud = unsafe { RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")) };
@@ -731,6 +799,20 @@ impl Clipboard {
             history != 0 && cloud != 0,
             "clipboard privacy formats unavailable"
         );
+        let name = |format: u32| {
+            let mut name = [0u16; 128];
+            let n = unsafe { GetClipboardFormatNameW(format, &mut name) }.max(0) as usize;
+            String::from_utf16_lossy(&name[..n])
+        };
+        let mut all = Vec::new();
+        while let next @ 1.. = unsafe { EnumClipboardFormats(all.last().copied().unwrap_or(0)) } {
+            all.push(next);
+        }
+        let owned = unsafe { GetClipboardOwner() }
+            .is_ok_and(|owner| unsafe { IsWindow(Some(owner)) }.as_bool());
+        if ole_remains(&all.iter().map(|format| name(*format)).collect::<Vec<_>>(), owned) {
+            return Ok(());
+        }
         loop {
             unsafe {
                 SetLastError(ERROR_SUCCESS);
@@ -743,7 +825,8 @@ impl Clipboard {
                 break;
             }
             ensure!(
-                [1, 7, 13, 16, history, cloud].contains(&format),
+                [1, 7, 13, 16, history, cloud].contains(&format)
+                    || also.contains(&name(format).as_str()),
                 "clipboard is not plain text; refusing to overwrite it"
             );
             let h = unsafe { GetClipboardData(format)? };
@@ -763,6 +846,13 @@ impl Clipboard {
                 let _ = GlobalUnlock(mem);
             }
         }
+        Ok(())
+    }
+    fn install(&mut self, text: &str) -> Result<()> {
+        let _open = ClipboardOpen::open(self.owner)?;
+        self.save(&[])?;
+        let history = unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
+        let cloud = unsafe { RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")) };
         let utf16: Vec<_> = text
             .encode_utf16()
             .chain([0])
@@ -771,11 +861,10 @@ impl Clipboard {
         unsafe {
             EmptyClipboard()?;
         }
-        let result = Self::put(history, &[0; 4])
+        self.installed = true;
+        Self::put(history, &[0; 4])
             .and_then(|()| Self::put(cloud, &[0; 4]))
-            .and_then(|()| Self::put(13, &utf16));
-        self.installed = Some(unsafe { GetClipboardSequenceNumber() });
-        result
+            .and_then(|()| Self::put(13, &utf16))
     }
     fn put(format: u32, bytes: &[u8]) -> Result<()> {
         let mem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len())? };
@@ -796,29 +885,338 @@ impl Clipboard {
         }
         Ok(())
     }
+    /// The text `pid` just put on the clipboard, with the kept content back in its place before
+    /// anybody else can open the clipboard. Nothing, and nothing changed, when it is another's.
+    fn exchange(&mut self, pid: u32) -> Result<Option<String>> {
+        let _open = ClipboardOpen::wait(self.owner)?;
+        let mut owner = 0;
+        if let Ok(h) = unsafe { GetClipboardOwner() } {
+            unsafe { GetWindowThreadProcessId(h, Some(&mut owner)) };
+        }
+        if owner != pid {
+            return Ok(None);
+        }
+        let mut text = None;
+        if let Ok(h) = unsafe { GetClipboardData(13) } {
+            let mem = HGLOBAL(h.0);
+            let units = unsafe { GlobalSize(mem) } / 2;
+            let raw = unsafe { GlobalLock(mem) }.cast::<u16>();
+            if !raw.is_null() {
+                let all = unsafe { std::slice::from_raw_parts(raw, units) };
+                let end = all.iter().position(|unit| *unit == 0).unwrap_or(units);
+                text = Some(String::from_utf16_lossy(&all[..end]));
+                unsafe {
+                    let _ = GlobalUnlock(mem);
+                }
+            }
+        }
+        unsafe {
+            EmptyClipboard()?;
+        }
+        for (id, bytes) in &self.original {
+            Self::put(*id, bytes).context("could not put the clipboard text back")?;
+        }
+        Ok(text)
+    }
     fn restore(&mut self) -> Result<()> {
-        if let Some(seq) = self.installed {
-            let _open = ClipboardOpen::open(self.owner)?;
-            if seq == unsafe { GetClipboardSequenceNumber() } {
+        if self.installed {
+            let _open = ClipboardOpen::wait(self.owner)?;
+            // It is ours until another program empties it. The sequence number does not tell:
+            // Windows raises it again when the clipboard is closed (measured 2026-12-24), and
+            // the sign-in password or the sent text then stayed there.
+            if unsafe { GetClipboardOwner() }.is_ok_and(|owner| owner == self.owner) {
                 unsafe {
                     EmptyClipboard()?;
                 }
-                self.installed = Some(unsafe { GetClipboardSequenceNumber() });
                 for (id, bytes) in &self.original {
                     Self::put(*id, bytes)?;
-                    self.installed = Some(unsafe { GetClipboardSequenceNumber() });
                 }
             }
-            self.installed = None;
+            self.installed = false;
         }
         Ok(())
     }
+}
+/// Whether the clipboard holds only what OLE leaves behind when the program that offered an object
+/// is gone: its two marks, with nothing to read and nobody to ask, so there is nothing to keep.
+fn ole_remains(formats: &[String], owned: bool) -> bool {
+    !owned
+        && !formats.is_empty()
+        && formats.iter().all(|name| ["DataObject", "Ole Private Data"].contains(&name.as_str()))
+}
+#[cfg(test)]
+#[test]
+fn only_an_abandoned_ole_object_counts_as_an_empty_clipboard() {
+    let is = |formats: &[&str], owned| {
+        ole_remains(&formats.iter().map(|name| name.to_string()).collect::<Vec<_>>(), owned)
+    };
+    assert!(is(&["DataObject", "Ole Private Data"], false));
+    // Somebody can still deliver it.
+    assert!(!is(&["DataObject", "Ole Private Data"], true));
+    // Standard formats such as text and pictures have no name.
+    assert!(!is(&["DataObject", "", "Ole Private Data"], false));
+    assert!(!is(&["DataObject", "FileNameW", "Ole Private Data"], false));
+    assert!(!is(&[], false));
 }
 impl Drop for Clipboard {
     fn drop(&mut self) {
         let _ = self.restore();
         unsafe {
             let _ = DestroyWindow(self.owner);
+        }
+    }
+}
+/// The local date.
+pub fn today() -> (u16, u8, u8) {
+    let now = unsafe { GetLocalTime() };
+    (now.wYear, now.wMonth as u8, now.wDay as u8)
+}
+
+/// Reasons to read one screen by OCR instead of KakaoTalk's own copy.
+const NO_LIST: &str = "the room shows no single message list; read one screen by OCR";
+const NOT_TEXT: &str = "the clipboard holds more than text; read one screen by OCR";
+const NOT_COPIED: &str = "KakaoTalk copied nothing; read one screen by OCR";
+/// The one reason that a moment later may be gone.
+pub const TYPING: &str = "keys kept coming in KakaoTalk; read one screen by OCR";
+/// What a browser puts beside a copied text; its bytes go back unchanged.
+const WITH_TEXT: [&str; 5] = [
+    "HTML Format",
+    "Rich Text Format",
+    "Chromium internal source URL",
+    "Chromium internal source RFH token",
+    "ExcludeClipboardContentFromMonitorProcessing",
+];
+/// With KakaoTalk in front a key pressed during the copy would become a shortcut (Ctrl+W closes
+/// the room; measured 2026-12-24), so the copy goes into a gap between the person's keys.
+const GAP: Duration = Duration::from_millis(300);
+/// How long one read waits for such gaps altogether.
+const PATIENCE: Duration = Duration::from_secs(2);
+
+/// One room's message list, read by KakaoTalk's own "select all" and "copy" keys. They are posted
+/// to that list alone: no window comes to the front and the pointer stays. When it is dropped the
+/// list is at its end again and nothing stays selected.
+pub struct RoomCopy {
+    window: Window,
+    list: HWND,
+    thread: u32,
+    scrolled: bool,
+    selected: bool,
+    /// What the read has waited for the person's keys.
+    pub waited: Duration,
+}
+impl RoomCopy {
+    pub fn new(w: &Window) -> std::result::Result<Self, &'static str> {
+        unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
+            let mut name = [0u16; 128];
+            let n = unsafe { GetClassNameW(h, &mut name) }.max(0) as usize;
+            if String::from_utf16_lossy(&name[..n]).starts_with("EVA_VH_ListControl")
+                && unsafe { IsWindowVisible(h) }.as_bool()
+            {
+                unsafe { &mut *(data.0 as *mut Vec<HWND>) }.push(h);
+            }
+            BOOL(1)
+        }
+        let h = same_window(w).map_err(|_| NO_LIST)?;
+        let mut lists = Vec::<HWND>::new();
+        unsafe {
+            let _ = EnumChildWindows(Some(h), Some(visit), LPARAM(&mut lists as *mut _ as isize));
+        }
+        let [list] = lists.as_slice() else {
+            return Err(NO_LIST);
+        };
+        Ok(Self {
+            window: w.clone(),
+            list: *list,
+            thread: unsafe { GetWindowThreadProcessId(*list, None) },
+            scrolled: false,
+            selected: false,
+            waited: Duration::ZERO,
+        })
+    }
+
+    /// Width and height of the list in pixels at 100 %.
+    pub fn size(&self) -> (f64, f64) {
+        let _dpi = Dpi::aware();
+        let [_, _, width, height] = rect(self.list).unwrap_or([0; 4]);
+        let scale = f64::from(unsafe { GetDpiForWindow(self.list) }.max(96)) / 96.0;
+        (f64::from(width.max(200)) / scale, f64::from(height.max(200)) / scale)
+    }
+
+    fn in_front(&self) -> bool {
+        let front = unsafe { GetForegroundWindow() };
+        !front.0.is_null() && unsafe { GetWindowThreadProcessId(front, None) } == self.thread
+    }
+
+    /// Wait for a gap in the person's keys while KakaoTalk is in front. A moving mouse is no
+    /// reason to wait. False: the keys kept coming.
+    fn gap(&mut self) -> bool {
+        let started = std::time::Instant::now();
+        // The last input before this moment may have been the mouse; nothing tells.
+        let age = last_input().map_or(0, |last| unsafe { GetTickCount() }.wrapping_sub(last));
+        let mut quiet = if keys().0 { Duration::ZERO } else { Duration::from_millis(age.into()) };
+        let mut key = started;
+        let found = loop {
+            if !self.in_front() || quiet + key.elapsed() >= GAP {
+                break true;
+            }
+            if self.waited + started.elapsed() >= PATIENCE {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            let (down, pressed) = keys();
+            if down || pressed {
+                (key, quiet) = (std::time::Instant::now(), Duration::ZERO);
+            }
+        };
+        self.waited += started.elapsed();
+        found
+    }
+
+    /// The loaded messages as KakaoTalk copies them. The inner error is the reason to use OCR.
+    pub fn text(&mut self) -> Result<std::result::Result<String, &'static str>> {
+        ensure!(unlocked(), "screen is locked, secure, or not in this interactive desktop");
+        same_window(&self.window)?;
+        // One copy at a time, or one would keep the other's conversation as the person's text.
+        let one = Handle(unsafe { CreateMutexW(None, false, w!("Local\\kakaocli-copy"))? });
+        let _ = unsafe { WaitForSingleObject(one.0, 5000) };
+        let copied = self.copy();
+        unsafe {
+            let _ = ReleaseMutex(one.0);
+        }
+        copied
+    }
+
+    fn copy(&mut self) -> Result<std::result::Result<String, &'static str>> {
+        let mut board = Clipboard::new()?;
+        {
+            let _open = ClipboardOpen::wait(board.owner)?;
+            if board.save(&WITH_TEXT).is_err() {
+                return Ok(Err(NOT_TEXT));
+            }
+        }
+        let mine = unsafe { GetCurrentThreadId() };
+        loop {
+            if !self.gap() {
+                return Ok(Err(TYPING));
+            }
+            if !unsafe { AttachThreadInput(mine, self.thread, true) }.as_bool() {
+                return Ok(Err(NOT_COPIED)); // A plain "a" and "c" would go to the message field.
+            }
+            if !self.in_front() || keys() == (false, false) {
+                break;
+            }
+            unsafe {
+                let _ = AttachThreadInput(mine, self.thread, false);
+            }
+        }
+        let before = unsafe { GetClipboardSequenceNumber() };
+        let changed = || unsafe { GetClipboardSequenceNumber() } != before;
+        // KakaoTalk reads Ctrl from its thread's key state. It is held only until the copy is
+        // there, about a millisecond for one screen of messages.
+        const MODIFIERS: [VIRTUAL_KEY; 8] =
+            [VK_CONTROL, VK_LCONTROL, VK_SHIFT, VK_MENU, VK_LSHIFT, VK_RSHIFT, VK_LMENU, VK_RMENU];
+        let mut old = [0u8; 256];
+        let held = unsafe { GetKeyboardState(&mut old) }.is_ok() && {
+            let mut state = old;
+            for (i, key) in MODIFIERS.into_iter().enumerate() {
+                state[key.0 as usize] = if i < 2 { 0x80 } else { 0 };
+            }
+            unsafe { SetKeyboardState(&state) }.is_ok()
+        };
+        if held {
+            self.selected = true;
+            for (key, scan) in [(b'A', 0x1e), (b'C', 0x2e)] {
+                let _ = unsafe {
+                    PostMessageW(Some(self.list), WM_KEYDOWN, WPARAM(key.into()), LPARAM(1 | scan << 16))
+                };
+            }
+            let started = std::time::Instant::now();
+            while !changed() && started.elapsed() < Duration::from_secs(3) {
+                std::hint::spin_loop();
+            }
+            // Only these keys go back: another one may have been pressed meanwhile.
+            let mut state = [0u8; 256];
+            if unsafe { GetKeyboardState(&mut state) }.is_err() {
+                state = old;
+            }
+            for key in MODIFIERS {
+                state[key.0 as usize] = old[key.0 as usize];
+            }
+            let _ = unsafe { SetKeyboardState(&state) };
+        }
+        unsafe {
+            let _ = AttachThreadInput(mine, self.thread, false);
+        }
+        if !held || !changed() {
+            return Ok(Err(NOT_COPIED));
+        }
+        Ok(board
+            .exchange(self.window.pid)?
+            .filter(|text| !text.trim().is_empty())
+            .ok_or(NOT_COPIED))
+    }
+
+    /// Go to the top of the loaded messages, where KakaoTalk loads older ones, or to the end.
+    pub fn scroll(&mut self, up: bool) {
+        self.scrolled |= up;
+        let _dpi = Dpi::aware();
+        let [x, y, width, height] = rect(self.list).unwrap_or([0; 4]);
+        let packed = ((x + width / 2) & 0xffff) as isize | (((y + height / 2) & 0xffff) as isize) << 16;
+        let notches: i16 = if up { 200 } else { -200 };
+        let delta = (notches * WHEEL_DELTA as i16) as u16;
+        self.send(WM_MOUSEWHEEL, usize::from(delta) << 16, packed);
+    }
+
+    fn send(&self, message: u32, wparam: usize, lparam: isize) {
+        unsafe {
+            SendMessageTimeoutW(
+                self.list,
+                message,
+                WPARAM(wparam),
+                LPARAM(lparam),
+                SMTO_ABORTIFHUNG,
+                400,
+                None,
+            );
+        }
+    }
+
+    /// A click in the empty left margin. The list is disabled for it, since a disabled window
+    /// cannot take the focus: the caret stays in the message field, and with it the Hangul letter
+    /// that is being composed (the click alone broke it 24 of 24 times, measured 2026-12-24).
+    fn clear_selection(&self) {
+        let mut area = RECT::default();
+        if unsafe { GetClientRect(self.list, &mut area) }.is_err() {
+            return;
+        }
+        let at = 5 | ((area.bottom - 8) as isize) << 16;
+        let _off = Disabled::new(self.list);
+        self.send(WM_LBUTTONDOWN, 1, at);
+        self.send(WM_LBUTTONUP, 0, at);
+    }
+}
+/// A control that is disabled until this is dropped, unless it already was.
+struct Disabled(Option<HWND>);
+impl Disabled {
+    fn new(h: HWND) -> Self {
+        let was = unsafe { EnableWindow(h, false) }.as_bool();
+        Self((!was).then_some(h))
+    }
+}
+impl Drop for Disabled {
+    fn drop(&mut self) {
+        if let Some(h) = self.0 {
+            let _ = unsafe { EnableWindow(h, true) };
+        }
+    }
+}
+impl Drop for RoomCopy {
+    fn drop(&mut self) {
+        if self.scrolled {
+            self.scroll(false);
+        }
+        if self.selected {
+            self.clear_selection();
         }
     }
 }
@@ -914,6 +1312,13 @@ fn mouse(flags: MOUSE_EVENT_FLAGS) -> INPUT {
             },
         },
     }
+}
+/// Whether a key or mouse button is down now, and whether one went down since the last call.
+fn keys() -> (bool, bool) {
+    (1..0xff).fold((false, false), |(down, pressed), k| {
+        let state = unsafe { GetAsyncKeyState(k) };
+        (down | (state < 0), pressed | (state & 1 != 0))
+    })
 }
 fn no_modifiers() -> bool {
     [
@@ -1774,18 +2179,46 @@ fn native_list_pane_and_tab_offset_do_not_depend_on_window_width() {
 }
 /// Switch tabs without touching the person's pointer or front window.
 fn switch_pane_background(main: &Window, to: Pane) -> Result<Vec<Line>> {
+    show_pane(main, to)?;
+    ocr(&capture(main)?)
+}
+fn show_pane(main: &Window, to: Pane) -> Result<()> {
     let [x, y] = tab_point(main, to)?;
     let point = POINT {
         x: main.rect[0] + (f64::from(main.rect[2]) * x) as i32,
         y: main.rect[1] + (f64::from(main.rect[3]) * y) as i32,
     };
-    post_click(checked_window(main)?, point, 1)?;
-    std::thread::sleep(Duration::from_millis(320));
-    ensure!(
-        list_pane(main) == Some(to),
-        "KakaoTalk did not show the expected tab"
-    );
-    ocr(&capture(main)?)
+    // 26.11 draws the sidebar in the view that holds the panes; the window itself ignores the click.
+    let sidebar = chats_view(main).and_then(|view| unsafe { GetParent(view) }.ok());
+    for target in sidebar.into_iter().chain([checked_window(main)?]) {
+        post_click(target, point, 1)?;
+        std::thread::sleep(Duration::from_millis(320));
+        if list_pane(main) == Some(to) {
+            return Ok(());
+        }
+    }
+    bail!("KakaoTalk did not show the expected tab")
+}
+/// The Chats pane for a search, which works in that pane also while another one is shown: its
+/// results have to be on the screen to be read. The Friends pane comes back when this is dropped.
+struct ChatsPane<'a>(&'a Window, bool);
+impl<'a> ChatsPane<'a> {
+    fn show(main: &'a Window) -> Result<Self> {
+        let _dpi = Dpi::aware();
+        let before = list_pane(main);
+        if before != Some(Pane::Chat) {
+            show_pane(main, Pane::Chat)?;
+        }
+        Ok(Self(main, before == Some(Pane::Friend)))
+    }
+}
+impl Drop for ChatsPane<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            let _dpi = Dpi::aware();
+            let _ = show_pane(self.0, Pane::Friend);
+        }
+    }
 }
 /// The chat list's search field: the `Edit` directly inside `ChatRoomListView_*`.
 ///
@@ -1851,21 +2284,126 @@ fn set_control_text(h: HWND, text: &str) -> Result<()> {
     ensure!(sent.0 != 0, "KakaoTalk did not accept the search text");
     Ok(())
 }
+/// Two rooms of one name, or a search that could not be read: nothing is opened by guess.
+#[derive(Debug, PartialEq)]
+pub struct Unclear(&'static str);
+impl std::fmt::Display for Unclear {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Unclear {}
+pub const SAME_NAME: Unclear =
+    Unclear("two rooms have this name; open the right one in KakaoTalk and try again");
+const UNREAD: Unclear =
+    Unclear("could not read the whole search in KakaoTalk; open the room there and try again");
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hit {
+    Same,
+    Other,
+    Unread,
+}
+/// Which search result has the wanted name (folded). KakaoTalk shows only names that contain it,
+/// so a row counts as the same one unless it is clearly longer or clearly another.
+fn hit(row: &str, wanted: &str) -> Hit {
+    let tight = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<Vec<_>>();
+    let wanted = tight(wanted);
+    let letters = |s: &[char]| s.iter().filter(|c| c.is_alphabetic()).count();
+    let mut read = Hit::Unread;
+    for seen in [crate::fold(row), crate::fold(&row.replace('6', "o"))] {
+        let seen = tight(&seen);
+        if letters(&seen) == 0 || letters(&seen) * 2 < letters(&wanted) {
+            continue;
+        }
+        read = Hit::Other;
+        if let Some(at) = seen.windows(wanted.len()).position(|part| part == wanted) {
+            // Before it the room's badge, after it the member count, also when misread.
+            let count = |c: &char| c.is_ascii_digit() || "lio|".contains(*c) || !c.is_alphanumeric();
+            if at <= 3 && seen[at + wanted.len()..].iter().all(count) {
+                return Hit::Same;
+            }
+        } else if seen.len() <= wanted.len() + (wanted.len() / 2).max(3) {
+            let mut row = vec![0; wanted.len() + 1];
+            for a in &seen {
+                let mut above = 0;
+                for (i, b) in wanted.iter().enumerate() {
+                    let here = if a == b { above + 1 } else { row[i + 1].max(row[i]) };
+                    above = std::mem::replace(&mut row[i + 1], here);
+                }
+            }
+            if row[wanted.len()] * 2 >= wanted.len() {
+                return Hit::Same;
+            }
+        }
+    }
+    read
+}
+/// The part of the Chats pane and the row of the only room with the wanted name.
+fn only_room(parts: &[Vec<Hit>]) -> std::result::Result<Option<(usize, usize)>, Unclear> {
+    let mut same = parts.iter().enumerate().flat_map(|(part, rows)| {
+        rows.iter().enumerate().filter(|(_, hit)| **hit == Hit::Same).map(move |(row, _)| (part, row))
+    });
+    match (same.next(), same.next()) {
+        (Some(_), Some(_)) => Err(SAME_NAME),
+        _ if parts.iter().flatten().any(|hit| *hit == Hit::Unread) => Err(UNREAD),
+        (found, _) => Ok(found),
+    }
+}
+#[cfg(test)]
+#[test]
+fn a_room_is_opened_only_when_its_name_is_the_only_one() {
+    use Hit::{Other, Same, Unread};
+    let name = crate::fold("El Fenómeno");
+    for (row, is) in [
+        ("0 다 Fen6meno", Same),
+        ("El Fenómeno 1", Same),
+        ("El Fenomeno l2", Same),
+        ("El Fenómeno 가족방", Other),
+        ("1", Unread),
+        ("0 다", Unread),
+        ("", Unread),
+    ] {
+        assert_eq!(hit(row, &name), is, "{row}");
+    }
+    assert_eq!(hit("프로젝트 팀2", &crate::fold("프로젝트 팀")), Same); // May be a member count.
+    let is = |parts: &[Vec<Hit>]| only_room(parts).map_err(|unclear| unclear.0);
+    assert_eq!(is(&[vec![], vec![Other, Same]]), Ok(Some((1, 1))));
+    assert_eq!(is(&[vec![Other], vec![]]), Ok(None));
+    // One in each part, two in one part.
+    assert_eq!(is(&[vec![Same], vec![Same]]), Err(SAME_NAME.0));
+    assert_eq!(is(&[vec![], vec![Same, Other, Same]]), Err(SAME_NAME.0));
+    // An unread row may be the second one.
+    assert_eq!(is(&[vec![Unread], vec![Same]]), Err(UNREAD.0));
+}
+/// Set when this run opened a room for a read although a second one of its name was possible.
+static UNCHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn unchecked_note() -> Option<&'static str> {
+    UNCHECKED.load(std::sync::atomic::Ordering::Relaxed).then_some(
+        "opened the first search result; another room of the same name could not be ruled out",
+    )
+}
+/// `open_via_search` for a read. Where the search could not be read (another KakaoTalk version,
+/// scale or theme) it opens the first result, whose title is checked afterwards.
+pub fn open_for_read(main: &Window, p: &Profile, name: &str) -> Result<Window> {
+    open_via_search(main, p, name).or_else(|e| {
+        if e.downcast_ref() != Some(&UNREAD) {
+            return Err(e);
+        }
+        let _dpi = Dpi::aware();
+        let _pane = ChatsPane::show(main)?;
+        UNCHECKED.store(true, std::sync::atomic::Ordering::Relaxed);
+        open_first_result(main, p, name, false)
+    })
+}
 /// Open a room through KakaoTalk's own search field, without the pointer or the keyboard.
 ///
-/// Enter opens the first result, so it is posted only when the first result is the wanted room.
-/// KakaoTalk brings the new room to the front; the person's window is put back at once. A field
-/// that already holds the person's text is left alone, and the text is cleared afterwards.
+/// Both parts of the Chats tab are searched, 채팅 and 오픈채팅, and the room is opened only when
+/// it is the only one of its name; `Unclear` otherwise. KakaoTalk brings the new room to the
+/// front; the person's window is put back at once. A field that already holds the person's text is
+/// left alone, and the text is cleared afterwards.
 pub fn open_via_search(main: &Window, p: &Profile, name: &str) -> Result<Window> {
-    search_and_open(main, p, name, false)
-}
-/// The window part that holds the search field's first result row (26.10/26.11: header at
-/// y 0.09, first result from 0.17).
-const FIRST_RESULT: [f32; 4] = [0.2, 0.06, 1.0, 0.34];
-/// Open a room through the search; `self_chat` also requires the first result row to carry
-/// the self chat's "나" badge, so a friend or room with the same name is never opened instead.
-fn search_and_open(main: &Window, p: &Profile, name: &str, self_chat: bool) -> Result<Window> {
     let _dpi = Dpi::aware();
+    let _pane = ChatsPane::show(main).map_err(|_| UNREAD)?;
     let field = list_search_field(main).context("no KakaoTalk search field is available")?;
     ensure!(
         control_text(field)?.trim().is_empty(),
@@ -1873,25 +2411,352 @@ fn search_and_open(main: &Window, p: &Profile, name: &str, self_chat: bool) -> R
     );
     let person = foreground_window();
     let before: Vec<_> = windows()?.iter().map(|w| w.id).collect();
+    let half = Half::keep(main).ok_or(UNREAD)?;
+    let wanted = crate::fold(name);
+    let result = (|| -> Result<Window> {
+        let started = std::time::Instant::now();
+        let look = |chats: bool| -> Result<Vec<(Hit, POINT)>> {
+            set_control_text(field, "")?;
+            half.show(chats)?;
+            let rows = results(main, field, name)?;
+            Ok(rows.into_iter().map(|(text, at)| (hit(&text, &wanted), at)).collect())
+        };
+        let hits = |rows: &[(Hit, POINT)]| rows.iter().map(|(hit, _)| *hit).collect::<Vec<_>>();
+        let open = look(false)?;
+        let mut rows = look(true)?;
+        let Some((part, row)) = only_room(&[hits(&open), hits(&rows)])? else {
+            bail!("no room has this name");
+        };
+        if part == 0 {
+            rows = look(false)?;
+            ensure!(only_room(&[hits(&rows)])? == Some((0, row)), UNREAD);
+        }
+        crate::timing::lap("search_result", started);
+        // Another pane's first row is no search result.
+        ensure!(list_pane(main) == Some(Pane::Chat), "the Chats tab is not shown any more");
+        let entered = std::time::Instant::now();
+        if row == 0 {
+            press_enter(field)?;
+        } else {
+            let list = search_list(main).context("KakaoTalk shows no search list")?;
+            post_click(list.0, rows[row].1, 2)?;
+        }
+        if let Some(open) = wait_for_room(p, name, 24) {
+            crate::timing::lap("room_open", entered);
+            return Ok(open);
+        }
+        for other in windows()?.iter().filter(|w| crate::is_room(p, &w.title) && !before.contains(&w.id)) {
+            let _ = close_window(other);
+        }
+        bail!("the search result did not open the room")
+    })();
+    let _ = set_control_text(field, "");
+    if std::env::var_os("KAKAOCLI_DEBUG").is_some()
+        && let Err(e) = &result
+    {
+        eprintln!("search: {e:#}");
+    }
+    put_back(person);
+    result
+}
+fn press_enter(field: HWND) -> Result<()> {
+    for (message, lparam) in [(WM_KEYDOWN, 0x1c_0001), (WM_KEYUP, 0xc01c_0001)] {
+        unsafe { PostMessageW(Some(field), message, WPARAM(VK_RETURN.0 as usize), LPARAM(lparam))? };
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Ok(())
+}
+/// The person's window in front again: KakaoTalk activates a room a moment after it exists.
+fn put_back(person: Option<usize>) {
+    if let Some(id) = person {
+        for _ in 0..4 {
+            restore_foreground(id);
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+}
+/// The native list of search results and whether it is shown; it is there without a search too.
+fn search_list(main: &Window) -> Option<(HWND, bool)> {
+    unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
+        if window_title(h).starts_with("SearchListCtrl_")
+            && unsafe { GetParent(h) }.is_ok_and(|view| window_title(view).starts_with("ChatRoomListView_"))
+        {
+            unsafe { *(data.0 as *mut Option<HWND>) = Some(h) };
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut list: Option<HWND> = None;
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(checked_window(main).ok()?),
+            Some(visit),
+            LPARAM(&mut list as *mut _ as isize),
+        );
+    }
+    list.map(|h| (h, unsafe { IsWindowVisible(h) }.as_bool()))
+}
+/// The names of all rooms a search shows in the shown part, and a point in each row. An error
+/// when the result does not settle, may go on below the window, or shows rows without pictures.
+fn results(main: &Window, field: HWND, name: &str) -> Result<Vec<(String, POINT)>> {
+    let typed = std::time::Instant::now();
+    set_control_text(field, name)?;
+    let mut last = Vec::new();
+    let (frame, [x, y, width, height]) = loop {
+        std::thread::sleep(Duration::from_millis(150));
+        ensure!(typed.elapsed() < Duration::from_secs(4), UNREAD);
+        let Some((list, true)) = search_list(main) else {
+            continue;
+        };
+        let frame = capture(main)?;
+        let area = rect(list)?;
+        let scale = f64::from(frame.width()) / f64::from(main.rect[2].max(1));
+        let at = |n: i32| (f64::from(n) * scale).max(0.0) as u32;
+        let area = [
+            at(area[0] - main.rect[0]),
+            at(area[1] - main.rect[1]),
+            at(area[2]),
+            at(area[3]),
+        ];
+        let view = image::imageops::crop_imm(&frame, area[0], area[1], area[2], area[3]).to_image();
+        // Two equal pictures, the second at least 0.4 s after the text: the list is filtered.
+        if view.as_raw() == &last && typed.elapsed() >= Duration::from_millis(400) {
+            break (frame, area);
+        }
+        last = view.into_raw();
+    };
+    let view = image::imageops::crop_imm(&frame, x, y, width, height).to_image();
+    let unit = x as f32 / 66.0;
+    let bands = picture_rows(&view, unit).ok_or(UNREAD)?;
+    let scale = f64::from(main.rect[2]) / f64::from(frame.width().max(1));
+    let mut rows = Vec::new();
+    for (top, bottom) in bands {
+        let mut text = String::new();
+        // The name with the line below it, then alone: a lone short line is missed at times.
+        for tall in [bottom - top + (4.0 * unit) as u32, (28.0 * unit) as u32] {
+            let part = [
+                (x as f32 + 78.0 * unit) / frame.width() as f32,
+                (y + top).saturating_sub((4.0 * unit) as u32) as f32 / frame.height() as f32,
+                (frame.width() as f32 - 85.0 * unit) / frame.width() as f32,
+                (y + top + tall).min(frame.height()) as f32 / frame.height() as f32,
+            ];
+            text = top_line(ocr_region(&frame, part)?);
+            if hit(&text, &crate::fold(name)) != Hit::Unread {
+                break;
+            }
+        }
+        if std::env::var_os("KAKAOCLI_DEBUG").is_some() {
+            eprintln!("search row: {text:?}");
+        }
+        let middle = y + (top + bottom) / 2;
+        let at = |n: u32| (f64::from(n) * scale) as i32;
+        rows.push((
+            text,
+            POINT { x: main.rect[0] + at(x + width / 2), y: main.rect[1] + at(middle) },
+        ));
+    }
+    Ok(rows)
+}
+/// The topmost line of a row's text, left to right: badge, name, member count.
+fn top_line(mut lines: Vec<Line>) -> String {
+    let cy = |l: &Line| l.rect[1] + l.rect[3] / 2.0;
+    let Some(top) = lines.iter().map(cy).min_by(f32::total_cmp) else {
+        return String::new();
+    };
+    lines.retain(|l| (cy(l) - top).abs() <= l.rect[3] / 2.0);
+    lines.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
+    lines.into_iter().map(|l| l.text).collect::<Vec<_>>().join(" ")
+}
+/// Top and bottom of each room picture in a list. `unit` is one pixel at 100 %: pictures are 44
+/// of them high and stand 20 from the left, names start at 80 (measured on 26.11). Nothing when
+/// the list may go on below, or shows text without a picture.
+fn picture_rows(view: &RgbImage, unit: f32) -> Option<Vec<(u32, u32)>> {
+    let at = |n: f32| ((n * unit) as u32).min(view.width().saturating_sub(1));
+    let ink = |y: u32, from: f32, to: f32| {
+        let base = view.get_pixel(at(6.0), y).0;
+        (at(from)..at(to)).any(|x| {
+            let pixel = view.get_pixel(x, y).0;
+            pixel.iter().zip(base).map(|(a, b)| a.abs_diff(b) as u32).sum::<u32>() > 36
+        })
+    };
+    let mut rows = Vec::<(u32, u32)>::new();
+    let mut text = false;
+    for y in 0..view.height() {
+        text |= ink(y, 80.0, 100.0);
+        if ink(y, 20.0, 64.0) {
+            match rows.last_mut() {
+                Some((_, end)) if (y - *end) as f32 <= 6.0 * unit => *end = y,
+                _ => rows.push((y, y)),
+            }
+        }
+    }
+    let cut = rows.last().is_some_and(|(_, end)| *end + 2 >= view.height());
+    rows.retain(|(top, end)| (end - top) as f32 >= 24.0 * unit);
+    (!cut && (!text || !rows.is_empty())).then_some(rows)
+}
+#[cfg(test)]
+#[test]
+fn every_picture_in_the_search_is_one_row() {
+    for unit in [1.0f32, 1.5] {
+        let px = |n: f32| (n * unit) as u32;
+        let mut view = RgbImage::from_pixel(px(700.0), px(860.0), image::Rgb([255; 3]));
+        let mut draw = |x: f32, y: f32, w: f32, h: f32| {
+            for (y, x) in (px(y)..px(y + h)).flat_map(|y| (px(x)..px(x + w)).map(move |x| (y, x))) {
+                view.put_pixel(x, y, image::Rgb([90, 120, 160]));
+            }
+        };
+        draw(20.0, 13.0, 44.0, 44.0);
+        draw(80.0, 20.0, 60.0, 12.0);
+        draw(20.0, 83.0, 44.0, 44.0);
+        let rows = picture_rows(&view, unit).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].0.abs_diff(px(83.0)) <= 1);
+        // A row at the lower edge: more rooms may follow.
+        for (y, x) in (px(845.0)..px(860.0)).flat_map(|y| (px(20.0)..px(64.0)).map(move |x| (y, x))) {
+            view.put_pixel(x, y, image::Rgb([90, 120, 160]));
+        }
+        assert_eq!(picture_rows(&view, unit), None);
+    }
+    let mut view = RgbImage::from_pixel(700, 860, image::Rgb([255; 3]));
+    assert_eq!(picture_rows(&view, 1.0), Some(vec![]));
+    view.put_pixel(90, 30, image::Rgb([0; 3]));
+    assert_eq!(picture_rows(&view, 1.0), None);
+}
+/// The two parts of the Chats pane, 채팅 and 오픈채팅, one of them shown. The part that was shown
+/// before comes back when this is dropped.
+struct Half<'a> {
+    main: &'a Window,
+    chats_before: bool,
+}
+impl<'a> Half<'a> {
+    fn keep(main: &'a Window) -> Option<Self> {
+        let chats_before = (0..4).find_map(|n| {
+            if n > 0 {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            halves(main)
+        })?;
+        Some(Self { main, chats_before: chats_before.chats_shown })
+    }
+    /// KakaoTalk ignores the click while it still clears a search, so the header is looked at
+    /// after each one.
+    fn show(&self, chats: bool) -> Result<()> {
+        for _ in 0..12 {
+            if let Some(now) = halves(self.main) {
+                if now.chats_shown == chats {
+                    return Ok(());
+                }
+                post_click(now.view, if chats { now.chats } else { now.open }, 1)?;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        bail!(UNREAD)
+    }
+}
+impl Drop for Half<'_> {
+    fn drop(&mut self) {
+        let _dpi = Dpi::aware();
+        let _ = self.show(self.chats_before);
+    }
+}
+struct Halves {
+    view: HWND,
+    chats: POINT,
+    open: POINT,
+    chats_shown: bool,
+}
+/// Where the two labels are and which one is shown: it stands out more from the background.
+fn halves(main: &Window) -> Option<Halves> {
+    let _dpi = Dpi::aware();
+    if list_pane(main) != Some(Pane::Chat) {
+        return None;
+    }
+    let view = chats_view(main)?;
+    let bounds = rect(view).ok()?;
+    let frame = capture(main).ok()?;
+    let scale = frame.width() as f32 / main.rect[2].max(1) as f32;
+    let left = (bounds[0] - main.rect[0]) as f32 * scale;
+    let top = (bounds[1] - main.rect[1]) as f32 * scale;
+    // Their places in pixels at 100 % from the corner of the view (26.11); the space beside a
+    // label tells the background.
+    let unit = left / 66.0;
+    let contrast = |from: f32, to: f32| {
+        let at = |n: f32, start: f32, end: u32| ((start + n * unit) as u32).min(end - 1);
+        let (width, height) = frame.dimensions();
+        let base = frame.get_pixel(at(from - 6.0, left, width), at(25.0, top, height)).0;
+        (at(17.0, top, height)..at(35.0, top, height))
+            .flat_map(|y| (at(from, left, width)..at(to, left, width)).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let pixel = frame.get_pixel(x, y).0;
+                pixel.iter().zip(base).map(|(a, b)| u32::from(a.abs_diff(b))).sum::<u32>()
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let (chats, open) = (contrast(20.0, 53.0), contrast(85.0, 152.0));
+    // Both labels are there, and one is clearly the stronger.
+    if chats.min(open) < 120 || chats.abs_diff(open) < 120 {
+        return None;
+    }
+    let point = |x: f32| POINT {
+        x: main.rect[0] + ((left + x * unit) / scale) as i32,
+        y: main.rect[1] + ((top + 26.0 * unit) / scale) as i32,
+    };
+    Some(Halves { view, chats: point(36.0), open: point(118.0), chats_shown: chats > open })
+}
+/// The native view of the Chats pane, which draws its own header.
+fn chats_view(main: &Window) -> Option<HWND> {
+    let field = list_search_field(main)?;
+    unsafe { GetParent(field) }.ok()
+}
+/// The window part that holds the search field's first result row (26.10/26.11: header at
+/// y 0.09, first result from 0.17).
+const FIRST_RESULT: [f32; 4] = [0.2, 0.06, 1.0, 0.34];
+/// Open the first room the search shows. For the self chat (`me`) that row has to carry its "나"
+/// badge, so a friend or room with the same name is never opened instead.
+fn open_first_result(main: &Window, p: &Profile, name: &str, me: bool) -> Result<Window> {
+    let _dpi = Dpi::aware();
+    let field = list_search_field(main).context("no KakaoTalk search field is available")?;
+    ensure!(
+        control_text(field)?.trim().is_empty(),
+        "the KakaoTalk search field already holds text; left it untouched"
+    );
+    // Another pane's first row is no search result, and Enter would open whatever chat is first.
+    let chats_shown = || list_pane(main) == Some(Pane::Chat);
+    ensure!(chats_shown(), "the Chats tab is not shown");
+    let person = foreground_window();
+    let before: Vec<_> = windows()?.iter().map(|w| w.id).collect();
     let result = (|| -> Result<Window> {
         // 26.11 can hide the list control while showing search results.
-        let layout = if self_chat { list_view_bounds(main).ok() } else { None };
+        let layout = if me { list_view_bounds(main).ok() } else { None };
         let typed = std::time::Instant::now();
         set_control_text(field, name)?;
         let wanted = crate::fold(name);
+        // The names start right of the pictures, at a fixed distance: in a wide window that is
+        // further left than a quarter of it (measured at 784 px, 2026-12-24).
+        let sidebar = chats_view(main).and_then(|v| rect(v).ok()).map_or(0, |r| r[0] - main.rect[0]);
+        let names = (2 * sidebar) as f32 / main.rect[2].max(1) as f32;
+        let left = if sidebar > 0 { names.min(0.25) } else { 0.25 };
+        let region = [left.min(FIRST_RESULT[0]), FIRST_RESULT[1], FIRST_RESULT[2], FIRST_RESULT[3]];
         let mut first = String::new();
         let mut verified_self = false;
+        let mut shown = false;
         // Only the first result row is read (a crop reads in a fraction of the whole
         // window's time), as soon as KakaoTalk has filtered the list.
         while typed.elapsed() < Duration::from_millis(3000) {
             std::thread::sleep(Duration::from_millis(100));
             let frame = capture(main)?;
-            let lines = ocr_region(&frame, FIRST_RESULT)?;
-            first = first_search_result(lines.clone());
+            let lines = ocr_region(&frame, region)?;
+            first = without_count(&first_search_result(lines.clone(), left));
+            shown |= !first.is_empty();
+            // An empty list a second after the text was set stays empty.
+            if !shown && typed.elapsed() > Duration::from_millis(1000) {
+                break;
+            }
             if search_result_is(&first, &wanted) {
-                if self_chat {
+                if me {
                     let marker = self_marker(main, &frame, layout, true)?;
-                    verified_self = first_result_row(&lines)
+                    verified_self = first_result_row(&lines, left)
                         .iter()
                         .any(|piece| marked_row(marker.as_ref(), &lines, piece));
                 }
@@ -1903,15 +2768,10 @@ fn search_and_open(main: &Window, p: &Profile, name: &str, self_chat: bool) -> R
             search_result_is(&first, &wanted),
             "the first search result is {first:?}"
         );
-        ensure!(
-            !self_chat || verified_self,
-            "the first search result is not the self chat"
-        );
+        ensure!(!me || verified_self, "the first search result is not the self chat");
+        ensure!(chats_shown(), "the Chats tab is not shown any more");
         let entered = std::time::Instant::now();
-        for (message, lparam) in [(WM_KEYDOWN, 0x1c_0001), (WM_KEYUP, 0xc01c_0001)] {
-            unsafe { PostMessageW(Some(field), message, WPARAM(VK_RETURN.0 as usize), LPARAM(lparam))? };
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        press_enter(field)?;
         if let Some(open) = wait_for_room(p, name, 24) {
             crate::timing::lap("room_open", entered);
             return Ok(open);
@@ -1932,21 +2792,15 @@ fn search_and_open(main: &Window, p: &Profile, name: &str, self_chat: bool) -> R
     {
         eprintln!("search: {e:#}");
     }
-    if let Some(id) = person {
-        // KakaoTalk activates the room a moment after it exists.
-        for _ in 0..4 {
-            restore_foreground(id);
-            std::thread::sleep(Duration::from_millis(80));
-        }
-    }
+    put_back(person);
     result
 }
 /// The topmost text in the result list, below the 채팅/오픈채팅 header.
-fn first_search_result(lines: Vec<Line>) -> String {
-    first_result_row(&lines).into_iter().map(|l| l.text).collect::<Vec<_>>().join(" ")
+fn first_search_result(lines: Vec<Line>, left: f32) -> String {
+    first_result_row(&lines, left).into_iter().map(|l| l.text).collect::<Vec<_>>().join(" ")
 }
 /// The pieces of the topmost result row, left to right.
-fn first_result_row(lines: &[Line]) -> Vec<Line> {
+fn first_result_row(lines: &[Line], left: f32) -> Vec<Line> {
     // 26.11 keeps the 채팅/오픈채팅 header above the results (y 0.09, results from 0.17),
     // so the header labels themselves are not results.
     let header = |text: &str| {
@@ -1963,7 +2817,7 @@ fn first_result_row(lines: &[Line]) -> Vec<Line> {
         .iter()
         .filter(|l| {
             l.rect[1] >= 0.085
-                && (0.25..0.60).contains(&l.rect[0])
+                && (left..0.60).contains(&l.rect[0])
                 && !l.text.trim().is_empty()
                 && !header_rows.iter().any(|y| (cy(l) - y).abs() <= 0.012)
         })
@@ -1992,8 +2846,29 @@ fn search_result_is(seen: &str, wanted: &str) -> bool {
             .map(|(a, b)| seen[a..].iter().zip(&wanted[b..]).take_while(|(x, y)| x == y).count())
             .max()
             .unwrap_or(0);
-        seen.len() <= wanted.len() + 3 && common * 10 >= wanted.len() * 6 && common > 0
+        // Two misread letters far apart ("[개발모임1 주말스타디 …") leave only short runs.
+        let mut row = vec![0; wanted.len() + 1];
+        for a in &seen {
+            let mut above = 0;
+            for (i, b) in wanted.iter().enumerate() {
+                let here = if a == b { above + 1 } else { row[i + 1].max(row[i]) };
+                above = std::mem::replace(&mut row[i + 1], here);
+            }
+        }
+        let in_order = row[wanted.len()];
+        seen.len() <= wanted.len() + 3
+            && (common * 10 >= wanted.len() * 6 && common > 0
+                || wanted.len() >= 8 && in_order * 10 >= wanted.len() * 8)
     })
+}
+#[cfg(test)]
+#[test]
+fn a_misread_search_result_is_still_the_wanted_room() {
+    let is = |seen: &str, wanted: &str| search_result_is(seen, &crate::fold(wanted));
+    assert!(is("0 다 Fen6meno", "El Fenómeno"));
+    assert!(is("0 [개발모임1 주말스타디 x 러스트 입문", "[개발모임] 주말스터디 x 러스트 입문"));
+    assert!(!is("[개발모임] 주말스터디 x 러스트 입문 심화반", "[개발모임] 주말스터디 x 러스트"));
+    assert!(!is("", "개발모임") && !is("다른 방 이름입니다", "[개발모임] 주말스터디"));
 }
 enum RowMatch {
     None,
@@ -2228,23 +3103,39 @@ pub fn list_index(main: &Window, p: &Profile, _idle: u64) -> Result<(Vec<Room>, 
     }
     Ok((rooms, views))
 }
-pub fn open_indexed(main: &Window, p: &Profile, target: &Room, idle: u64) -> Result<Window> {
+/// `strict`, for a send: a chat is opened only when it is the only one of its name.
+pub fn open_indexed(
+    main: &Window,
+    p: &Profile,
+    target: &Room,
+    idle: u64,
+    strict: bool,
+) -> Result<Window> {
     ensure!(
         p.input_y.is_some(),
         "opening rooms needs a verified Windows KakaoTalk layout"
     );
     if target.me {
+        let _chats = ChatsPane::show(main)?;
+        // It is never in the 오픈채팅 part, where a room can have the same name.
+        let half = Half::keep(main);
+        if let Some(half) = &half {
+            half.show(true)?;
+        }
         // The title remembered from the last open finds the row by search at once; the
         // badge check keeps a friend or room with the same name out.
         if !target.name.is_empty()
-            && let Ok(open) = search_and_open(main, p, &target.name, true)
+            && let Ok(open) = open_first_result(main, p, &target.name, true)
         {
             return Ok(open);
         }
         return open_self_row(main, p);
     }
-    if let Ok(open) = open_via_search(main, p, &target.name) {
-        return Ok(open);
+    let open = if strict { open_via_search } else { open_for_read };
+    match open(main, p, &target.name) {
+        // A friend without a chat yet is no search result.
+        Err(e) if !e.is::<Unclear>() && (!strict || target.pane == Pane::Friend) => {}
+        done => return done,
     }
     let _dpi = Dpi::aware();
     // Read the list exactly as it is. Nothing is raised or focused before the
@@ -2403,9 +3294,7 @@ pub fn send(w: &Window, text: &str, min_idle: u64) -> Result<()> {
         cursor: None,
     };
     if focus.old != h {
-        unsafe {
-            let _ = SetForegroundWindow(h);
-        }
+        take_foreground(h)?;
     }
     check_send_focus(w)?;
     let point = composer_point(w, h)?;

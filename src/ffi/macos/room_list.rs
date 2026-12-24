@@ -7,6 +7,7 @@
 )]
 
 use super::*;
+use crate::history::{PlacedRow, Row, Sender, one_line};
 use objc2_core_foundation::{CFGetTypeID, Type};
 use std::thread::sleep;
 
@@ -300,13 +301,21 @@ fn login_paste(ax: &CFType, win: &CFType, pid: i32, field: &CFType, text: &str) 
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
     let board = NSPasteboard::generalPasteboard();
     let kind = unsafe { NSPasteboardTypeString };
+    let types: Vec<String> = board
+        .types()
+        .map(|types| types.iter().map(|t| t.to_string()).collect())
+        .unwrap_or_default();
+    // Universal Clipboard: the content is on the other device and stays there. Reading it here
+    // would fetch it, so there is nothing to save.
+    let mirrored = types.iter().any(|t| t == "com.apple.is-remote-clipboard");
+    let text_only = |t: &String| {
+        *t == kind.to_string() || t == "NSStringPboardType" || t == "public.text"
+    };
     ensure!(
-        board
-            .types()
-            .is_none_or(|types| types.iter().all(|t| *t == *kind)),
+        mirrored || types.iter().all(text_only),
         "cannot preserve a non-text clipboard for login"
     );
-    let saved = board.stringForType(kind);
+    let saved = if mirrored { None } else { board.stringForType(kind) };
     click(
         ax,
         win,
@@ -623,14 +632,6 @@ pub struct RoomRows {
     restore_needed: bool,
 }
 
-/// A row and its distances in points from the end of the conversation.
-pub struct PlacedRow {
-    pub row: Row,
-    pub index: usize,
-    pub top: f64,
-    pub bottom: f64,
-}
-
 impl RoomRows {
     pub fn new(window: &Window) -> Option<Self> {
         let app = app_ax(window).ok()?;
@@ -880,46 +881,8 @@ struct Part {
     rect: CGRect,
 }
 
-#[derive(Debug, PartialEq)]
-pub enum Row {
-    Message {
-        from: Sender,
-        time: Option<String>,
-        /// More than one for a picture with text below it.
-        texts: Vec<String>,
-    },
-    /// Looks like a date divider; KakaoTalk does not tell the date.
-    Divider,
-    /// The read marker, a join or leave notice, the space at the end.
-    Other,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Sender {
-    Me,
-    Name(String),
-    /// A further row of the person above, without a name of its own.
-    Above,
-    /// A profile picture without a name: somebody else than above.
-    Unknown,
-}
-
 fn lower(r: CGRect) -> f64 {
     r.origin.y + r.size.height
-}
-
-/// Text on one line, as the rows are printed.
-fn one_line(text: &str) -> String {
-    let mut lines = text.split(['\n', '\r', '\u{2028}', '\u{2029}']);
-    let mut out = lines.next().unwrap_or_default().to_string();
-    for line in lines.map(str::trim_start).filter(|line| !line.is_empty()) {
-        out.truncate(out.trim_end().len());
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(line);
-    }
-    out
 }
 
 /// A name takes about 30 points above the message; without one the message starts at 5 to 10.

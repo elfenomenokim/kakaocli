@@ -88,6 +88,12 @@ impl Index {
         names.retain(|name| seen.insert(crate::fold(name)));
         names
     }
+    /// The signed-in person's name as KakaoTalk shows it: the title of the self chat.
+    #[cfg(windows)]
+    pub fn own_name(dir: &Path) -> Option<String> {
+        let name = Self::read(dir).ok()??.me()?.name.clone();
+        (!name.is_empty()).then_some(name).or_else(|| crate::account::name(dir))
+    }
     /// The self chat recorded by the last Chats-list scan.
     pub fn me(&self) -> Option<&Room> {
         self.rooms.iter().find(|r| r.me)
@@ -533,6 +539,9 @@ fn open_self(
             .iter()
             .find(|w| p.main.contains(&w.title.as_str()))
             .context("KakaoTalk main window is not open")?;
+        #[cfg(windows)]
+        let opened = native::open_indexed(main, p, &me, idle, false)?;
+        #[cfg(target_os = "macos")]
         let opened = native::open_indexed(main, p, &me, idle)?;
         if cfg!(windows) && stored {
             let _ = index.remember_me(dir, &opened.title);
@@ -561,11 +570,28 @@ pub fn resolve(
     ensure!(!query.is_empty(), "chat must not be empty");
     let windows = native::windows()?;
     if windows.iter().any(|w| exact_room(p, &query, w, true)) {
+        #[cfg(windows)]
+        if native::minimized().iter().any(|w| exact_room(p, &query, w, true)) {
+            bail!(native::SAME_NAME);
+        }
         let target = crate::read_target(p, settings, &query, windows)?;
         if let Ok(Some(mut index)) = Index::read(dir) {
             let _ = index.mark_recent(dir, &query);
         }
         return Ok((target, "open_exact", "exact"));
+    }
+    // A minimized room can be read as it is, by KakaoTalk's own copy of it.
+    #[cfg(windows)]
+    if aliases {
+        let me = is_self_alias(&query)
+            .then(|| Some(Index::read(dir).ok()??.me()?.name.clone()))
+            .flatten()
+            .filter(|name| !name.is_empty() && !windows.iter().any(|w| exact_room(p, name, w, true)));
+        let title = me.as_deref().unwrap_or(&query);
+        let mut same = native::minimized().into_iter().filter(|w| exact_room(p, title, w, true));
+        if let (Some(room), None) = (same.next(), same.next()) {
+            return Ok((room, "open_minimized", if me.is_some() { "self" } else { "exact" }));
+        }
     }
     // Reads also accept the person's own chat by alias ("나와의 채팅", "나") or by the
     // signed-in account name when no room or friend has that exact name.
@@ -580,10 +606,12 @@ pub fn resolve(
     }
     // An exact name opens at once; the list scan below is for partial names.
     #[cfg(windows)]
-    if let Some(main) = windows.iter().find(|w| p.main.contains(&w.title.as_str()))
-        && let Ok(opened) = native::open_via_search(main, p, &query)
-    {
-        return Ok((opened, "search", "exact"));
+    if let Some(main) = windows.iter().find(|w| p.main.contains(&w.title.as_str())) {
+        let open = if aliases { native::open_for_read } else { native::open_via_search };
+        match open(main, p, &query) {
+            Err(e) if !e.is::<native::Unclear>() => {}
+            done => return Ok((done?, "search", "exact")),
+        }
     }
     let mut index = Index::read(dir)?;
     let cached = index
@@ -648,6 +676,9 @@ pub fn resolve(
             .iter()
             .find(|w| p.main.contains(&w.title.as_str()))
             .context("KakaoTalk main window is not open")?;
+        #[cfg(windows)]
+        let opened = native::open_indexed(main, p, &target, open_idle, !aliases)?;
+        #[cfg(target_os = "macos")]
         let opened = native::open_indexed(main, p, &target, open_idle)?;
         if let Some(index) = &mut index {
             let _ = index.mark_recent(dir, &target.name);

@@ -7,7 +7,7 @@ flowchart TD
   A[kakaocli command] --> F[Find the room<br/>exact / prefix / initials<br/>stops if unclear]
   F --> B{read}
   B -->|macOS| M[KakaoTalk text<br/>macOS Accessibility]
-  B -->|Windows| C[Window capture<br/>on-device OCR]
+  B -->|Windows| C[KakaoTalk copy<br/>else local OCR]
   B -->|--android| D[UI nodes<br/>adb]
   M --> R[time sender: text<br/>text / JSON]
   C --> R
