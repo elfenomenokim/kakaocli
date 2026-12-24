@@ -1,27 +1,22 @@
-// Pixel rows and columns are bounded by the captured window; the casts are intentional.
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss
-)]
-
-use crate::{Message, Profile, Settings, Window, digest, native, ocr, save, state_file};
+use crate::{
+    Message, Settings, Window, digest,
+    native::{self, PlacedRow, RoomRows, Row, Sender},
+    ocr, save, state_file,
+};
 use anyhow::{Context, Result, ensure};
-use image::RgbImage;
-use ocr::Line;
 use regex::Regex;
 use std::{
     collections::BTreeMap, io::Read, path::Path, process::Command, sync::LazyLock, time::Instant,
 };
 
-const MAX_SCREENS: usize = 8;
-/// Points at the lower edge of a scrolled-up view that KakaoTalk may cover with the preview of
-/// a new message or the button that returns to the end.
-const COVERED: f64 = 55.0;
-const BINS: usize = 96;
-pub type Day = (u16, u8, u8);
+pub const PROVIDER: &str = "kakaotalk-accessibility";
+/// Note of a read that had to fall back to the one visible screen.
+pub const SCREEN_NOTE: &str = "KakaoTalk gave no message text; read one screen by OCR";
+const MAX_SCREENS: f64 = 8.0;
+const MAX_ROWS: usize = 60;
+type Day = (u16, u8, u8);
 
-pub fn divider(text: &str) -> Option<Day> {
+fn divider(text: &str) -> Option<Day> {
     static DATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:\s*[^\d\s]{1,2}\s+)?([0-9]{4})\s*[년./-]\s*([0-9]{1,2})\s*[월./-]\s*([0-9]{1,2})(?:\s*일|\b)").unwrap()
     });
@@ -90,391 +85,213 @@ fn message_minute(value: &str) -> Option<u16> {
     }
 }
 
-/// Mean brightness of one pixel row in equal parts of its width, and how many of them differ
-/// from the next one. A row of text or picture has many such edges, an empty row none.
-struct PixelRow {
-    bins: [u8; BINS],
-    edges: usize,
+/// The last messages of a read, newest first, as hashes. No chat text is stored.
+type Cursor = Vec<String>;
+const CURSOR_MESSAGES: usize = 8;
+
+fn hash(message: &Message) -> String {
+    let Message { sender, time, text } = message;
+    let part = |s: &Option<String>| s.clone().unwrap_or_default();
+    digest(format!("{}\0{}\0{text}", part(sender), part(time)).as_bytes())[..16].into()
 }
 
-fn pixel_rows(image: &RgbImage, scale: f64) -> Vec<PixelRow> {
-    // The scrollbar at the right edge moves against the conversation.
-    let width = (f64::from(image.width()) - 12.0 * scale).max(1.0) as usize;
-    image
-        .as_raw()
-        .chunks_exact(image.width() as usize * 3)
-        .map(|row| {
-            let mut bins = [0; BINS];
-            for (i, bin) in bins.iter_mut().enumerate() {
-                let from = (i * width / BINS).min(width - 1);
-                let to = ((i + 1) * width / BINS).max(from + 1);
-                let sum: usize = row[from * 3..to * 3].iter().map(|&v| usize::from(v)).sum();
-                *bin = (sum / ((to - from) * 3)) as u8;
-            }
-            let edges = bins.windows(2).filter(|p| p[0].abs_diff(p[1]) > 20).count();
-            PixelRow { bins, edges }
-        })
-        .collect()
-}
-
-/// How many pixel rows the newer view lies below the older one, from the pixels alone.
-/// `expected` are distances from the scrollbar; new messages or loaded history make one of
-/// them wrong, so they only decide between places that look alike.
-fn offset(
-    older: &[PixelRow],
-    newer: &[PixelRow],
-    covered: usize,
-    expected: &[f64],
-) -> Option<usize> {
-    const EDGES: usize = 5;
-    const ROWS: usize = 12;
-    let near = |d: usize| expected.iter().any(|e| (e - d as f64).abs() <= 3.0);
-    let clear = older.len().saturating_sub(covered);
-    let mut found: Vec<(usize, f64)> = Vec::new();
-    for d in 1..clear {
-        let (mut seen, mut equal) = (0_usize, 0_usize);
-        for (a, b) in older[d..clear].iter().zip(newer) {
-            let edges = a.edges.max(b.edges);
-            if edges < EDGES {
-                continue;
-            }
-            seen += 1;
-            let differ = a
-                .bins
-                .iter()
-                .zip(&b.bins)
-                .filter(|(a, b)| a.abs_diff(**b) > 20);
-            equal += usize::from(differ.count() * 3 <= edges);
-        }
-        let share = equal as f64 / seen.max(1) as f64;
-        // Two bubbles of one person look partly alike; away from the scrollbar's distance
-        // nearly every row has to agree.
-        if equal >= ROWS && share >= if near(d) { 0.6 } else { 0.85 } {
-            found.push((d, share));
-        }
-    }
-    let best = found.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1))?;
-    let close: Vec<_> = found
-        .into_iter()
-        .filter(|(_, s)| *s >= best.1 - 0.1)
-        .collect();
-    if close.iter().all(|(d, _)| d.abs_diff(best.0) <= 2) {
-        return Some(best.0);
-    }
-    close
-        .into_iter()
-        .filter(|(d, _)| near(*d))
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(d, _)| d)
-}
-
-/// One line of text without the text itself: its hash and box in points. In a cursor `y` is
-/// the distance above the last line, else the center height.
-#[derive(Clone)]
-struct Mark {
-    hash: String,
-    y: f32,
-    left: f32,
-    width: f32,
-    /// Minute of the day of the next time below the line, and the day (yyyymmdd) of the
-    /// divider above it; -1 when the view does not show it.
-    minute: i32,
-    day: i32,
-}
-
-impl Mark {
-    /// A room can repeat the same text every hour or every morning.
-    fn same_moment(&self, other: &Self) -> bool {
-        let agree = |a: i32, b: i32| a == b || a < 0 || b < 0;
-        agree(self.minute, other.minute) && agree(self.day, other.day)
-    }
-    fn equal(&self, other: &Self) -> bool {
-        self.hash == other.hash && self.same_moment(other)
-    }
-    /// The same line with a letter recognized differently keeps its place and width.
-    fn alike(&self, other: &Self) -> bool {
-        self.same_moment(other)
-            && (self.left - other.left).abs() <= 4.0
-            && (self.width - other.width).abs() <= 5.0
-    }
-}
-
-/// The last lines of the newest view, newest first. No chat text is stored.
-type Cursor = Vec<Mark>;
-const CURSOR_LINES: usize = 8;
-
+/// A cursor of an older version names lines of recognized text and is not found.
 fn parse_cursor(text: &str) -> Cursor {
-    // An older version wrote one hash of a whole row here; it names no line and is not found.
-    text.strip_prefix("v2")
+    text.strip_prefix("v3 ")
         .into_iter()
         .flat_map(str::split_whitespace)
-        .filter_map(|item| {
-            let mut parts = item.split(',');
-            let hash = parts.next()?.to_string();
-            let mut number = || parts.next()?.parse::<i32>().ok();
-            Some(Mark {
-                hash,
-                y: number()? as f32,
-                left: number()? as f32,
-                width: number()? as f32,
-                minute: number()?,
-                day: number()?,
-            })
-        })
+        .map(str::to_string)
         .collect()
 }
 
-fn write_cursor(cursor: &Cursor) -> String {
-    cursor.iter().fold("v2".into(), |text, mark| {
-        let Mark {
-            hash,
-            y,
-            left,
-            width,
-            minute,
-            day,
-        } = mark;
-        format!("{text} {hash},{y:.0},{left:.0},{width:.0},{minute},{day}")
-    })
-}
-
-/// Lines that stay the same on every read, oldest first. `size` is a view in points.
-fn stable_lines(lines: &[Line], size: (f32, f32)) -> Vec<Mark> {
-    let center = |line: &Line| line.rect[1] + line.rect[3] * 0.5;
-    let mut sorted: Vec<_> = lines.iter().collect();
-    sorted.sort_by(|a, b| center(a).total_cmp(&center(b)));
-    let mut day = -1;
-    let mut marks: Vec<_> = sorted
-        .iter()
-        .map(|line| {
-            if let Some((y, m, d)) = ocr::line_day(line) {
-                day = i32::from(y) * 10_000 + i32::from(m) * 100 + i32::from(d);
-            }
-            let hash = ocr::stable_text(line).map(|text| digest(text.as_bytes())[..16].into());
-            Mark {
-                hash: hash.unwrap_or_default(),
-                y: center(line) * size.1,
-                left: line.rect[0] * size.0,
-                width: line.rect[2] * size.0,
-                minute: -1,
-                day,
-            }
-        })
-        .collect();
-    let mut minute = -1;
-    for (mark, line) in marks.iter_mut().zip(&sorted).rev() {
-        if let Some(time) = ocr::line_time(line).and_then(message_minute) {
-            minute = time.into();
-        }
-        mark.minute = minute;
-    }
-    marks.retain(|mark| !mark.hash.is_empty());
-    marks
-}
-
-/// The cursor for the next read.
-fn newest_lines(lines: &[Line], size: (f32, f32)) -> Cursor {
-    let mut stable = stable_lines(lines, size);
-    let end = stable.last().map_or(0.0, |mark| mark.y);
-    stable.reverse();
-    stable.truncate(CURSOR_LINES);
-    for mark in &mut stable {
-        mark.y = end - mark.y;
-    }
-    stable
-}
-
-/// Height of the last-read line in points. One line of short text can occur many times, so
-/// most of the stored lines have to be there in order. Without the last line itself the
-/// position is that of the newest stored line found: a message may then be shown again, but
-/// none is skipped.
-fn find_cursor(cursor: &Cursor, lines: &[Mark]) -> Option<f32> {
+/// The last-read message among `hashes` (oldest first). The stored messages have to follow each
+/// other there, except for deleted or edited ones; a short text repeated within a minute does
+/// not match alone. Where several places fit equally the oldest counts, and without the
+/// last-read message itself the newest stored one found: a message may be shown again, but none
+/// is skipped.
+fn find_cursor(cursor: &[String], hashes: &[String]) -> Option<usize> {
     let n = cursor.len();
-    let enough = |equal: usize, alike: usize| {
-        if n <= 2 {
-            equal == n
-        } else {
-            equal >= (n * 3).div_ceil(5)
-                || alike >= (n * 3).div_ceil(4) && equal >= (n * 3).div_ceil(10).max(2)
-        }
-    };
-    let mut best: Option<(usize, usize, f32)> = None;
-    for (skipped, start) in cursor.iter().enumerate().take(4) {
-        for (at, line) in lines.iter().enumerate() {
-            if !line.equal(start) && !line.alike(start) {
-                continue;
-            }
-            let (mut equal, mut alike) = (usize::from(line.equal(start)), 1);
-            let mut last = at;
-            for mark in &cursor[skipped + 1..] {
-                let above = || (last.saturating_sub(3)..last).rev();
-                if let Some(i) = above().find(|&i| lines[i].equal(mark)) {
+    let enough = if n <= 2 { n } else { (n * 3).div_ceil(5) };
+    let mut best: Option<(usize, usize)> = None;
+    for at in 0..hashes.len() {
+        for skipped in (0..n).filter(|&i| cursor[i] == hashes[at]) {
+            let (mut equal, mut last) = (1, at);
+            for stored in &cursor[skipped + 1..] {
+                let above = (last.saturating_sub(2)..last).rev();
+                if let Some(i) = above.into_iter().find(|&i| hashes[i] == *stored) {
                     equal += 1;
                     last = i;
-                } else if let Some(i) = above().find(|&i| lines[i].alike(mark)) {
-                    last = i;
-                } else {
-                    continue;
                 }
-                alike += 1;
             }
-            let score = equal + alike;
-            if enough(equal, alike) && best.is_none_or(|(most, _, _)| score > most) {
-                best = Some((score, skipped, line.y));
+            if equal >= enough && best.is_none_or(|(most, _)| equal > most) {
+                best = Some((equal, at));
             }
         }
     }
-    let (_, skipped, y) = best?;
-    // The last-read line itself may be the one that differs; it is at its distance below.
-    let end = y + cursor[skipped].y - cursor[0].y;
-    Some(
-        lines
-            .iter()
-            .map(|line| line.y)
-            .filter(|line| *line >= y && (line - end).abs() <= 5.0)
-            .fold(y, f32::max),
-    )
+    best.map(|(_, at)| at)
 }
 
-struct History<'a> {
-    settings: &'a Settings,
-    today: Day,
+/// The rows read so far and where the asked part of them begins.
+struct Scan {
     since: Option<u16>,
+    incremental: bool,
     cursor: Cursor,
     /// A cursor is stored, also one of an older version that cannot be found.
     stored: bool,
-    incremental: bool,
-    found: bool,
-    rows: Vec<Message>,
-    /// Width of a view, and the height of the newest one: the unit of `lines`.
-    size: (u32, u32),
-    /// Size of the newest view in points of the app.
-    points: (f32, f32),
-    /// Lines of all joined views; 0 is the top of the newest view, older lines are above it.
-    lines: Vec<Line>,
-    /// Top of the oldest view in pixels, on the same axis.
-    top: f32,
+    /// Height of the window's conversation in points.
+    view: f64,
+    /// Newest first.
+    rows: Vec<PlacedRow>,
+    /// The newest date divider as a place in `rows`, and whether it is today's.
+    day: Option<(usize, bool)>,
 }
 
-impl History<'_> {
-    /// Add the lines of a view. `joined` is its distance above the last one in pixels, its
-    /// height, and how much of its lower edge may be covered; none for the newest view.
-    fn add(&mut self, mut view: Vec<Line>, joined: Option<(usize, u32, usize)>) {
-        let unit = self.size.1 as f32;
-        if let Some((distance, height, covered)) = joined {
-            let newer = self.top;
-            self.top -= distance as f32;
-            for line in &mut view {
-                line.rect[1] = (line.rect[1] * height as f32 + self.top) / unit;
-                line.rect[3] *= height as f32 / unit;
+impl Scan {
+    /// The way back to the last-read message goes on past midnight; else today is the limit.
+    fn needs_day(&self) -> bool {
+        self.day.is_none()
+            && (self.since.is_some() || !self.incremental || self.cursor.is_empty())
+    }
+
+    /// The oldest row read names its sender, so the messages below it are complete.
+    fn complete(&self) -> bool {
+        self.rows.last().is_some_and(|row| {
+            !matches!(row.row, Row::Message { from: Sender::Above, .. })
+        })
+    }
+
+    fn height(&self) -> f64 {
+        self.rows.iter().map(|row| row.top).fold(0.0, f64::max)
+    }
+
+    /// The messages, oldest first, each with the place of its row.
+    fn messages(&self) -> Vec<(usize, Message)> {
+        let mut out: Vec<(usize, usize, Message)> = vec![];
+        let (mut run, mut sender) = (0, None::<String>);
+        for (at, placed) in self.rows.iter().enumerate().rev() {
+            let (from, time, texts) = match &placed.row {
+                Row::Message { from, time, texts } => (from, time, texts),
+                Row::Divider if self.day.is_some_and(|(day, _)| day <= at) => {
+                    (run, sender) = (run + 1, None);
+                    continue;
+                }
+                Row::Divider | Row::Other => continue,
+            };
+            let name = match from {
+                Sender::Name(name) => Some(name.clone()),
+                Sender::Me => Some("me".into()),
+                Sender::Unknown => Some("other".into()),
+                Sender::Above => sender.clone().or(Some("other".into())),
+            };
+            if matches!(from, Sender::Name(_) | Sender::Unknown) || name != sender {
+                run += 1;
             }
-            let end = self.top + height as f32;
-            let cut = seam(
-                newer,
-                end,
-                covered as f32,
-                unit,
-                view.iter().chain(&self.lines),
-            ) / unit;
-            let center = |line: &Line| line.rect[1] + line.rect[3] * 0.5;
-            view.retain(|line| center(line) < cut);
-            self.lines.retain(|line| center(line) >= cut);
+            sender = name;
+            out.extend(texts.iter().map(|text| {
+                let (sender, time, text) = (sender.clone(), time.clone(), text.clone());
+                (at, run, Message { sender, time, text })
+            }));
         }
-        self.lines.append(&mut view);
+        // Of the messages one person sent within a minute only the last one shows the time.
+        let mut below: Option<(usize, String)> = None;
+        for (_, run, message) in out.iter_mut().rev() {
+            if message.time.is_none() {
+                message.time = below.clone().filter(|(r, _)| r == run).map(|(_, time)| time);
+            }
+            below = message.time.clone().map(|time| (*run, time));
+        }
+        out.into_iter().map(|(at, _, message)| (at, message)).collect()
     }
 
-    /// All rows of the joined lines, without a boundary.
-    fn newest_view(&self) -> Vec<Message> {
-        let lines = self.lines.clone();
-        let (rows, _) =
-            ocr::mac_history_bodies(lines, self.size.0, self.size.1, None, self.settings);
-        rows.into_iter().map(|(_, row)| row).collect()
-    }
-
-    /// Group the joined lines into rows from the first boundary on; its name when there is one.
-    fn boundary(&mut self) -> Option<&'static str> {
+    /// The first message to return and why it is the first; the newest reason counts.
+    fn boundary(&self, messages: &[(usize, Message)]) -> Option<(usize, &'static str)> {
         // A time that was asked for counts also when the room was read since then.
         let anchor = (self.incremental || self.since.is_none())
-            .then(|| find_cursor(&self.cursor, &stable_lines(&self.lines, self.points)))
-            .flatten()
-            .map(|y| y / self.points.1);
-        let (rows, dividers) = ocr::mac_history_bodies(
-            self.lines.clone(),
-            self.size.0,
-            self.size.1,
-            anchor,
-            self.settings,
-        );
-        // A visible earlier divider with no later divider means this room's newest
-        // visible messages are from an earlier day, not today's matching clock time.
-        let dated = dividers.last().copied();
-        let resumed = self.incremental && anchor.is_some();
-        if !resumed && dated.is_some_and(|(_, day)| day < self.today) {
-            self.rows.clear();
-            return Some("today_start");
-        }
-        let date = dated.filter(|(_, day)| *day == self.today).map(|(i, _)| i);
-        let since = self.since.and_then(|since| {
-            rows.iter()
-                .enumerate()
-                .skip(date.unwrap_or(0))
-                .rfind(|(_, (_, row))| {
-                    row.time
-                        .as_deref()
-                        .and_then(message_minute)
-                        .is_some_and(|t| t < since)
-                })
-                .map(|(i, _)| i + 1)
-        });
-        // The next unread row; a plain read shows the last-read row too.
-        let anchor = anchor.map(|y| {
-            let unread = rows.iter().take_while(|(row, _)| *row <= y).count();
-            unread.saturating_sub(usize::from(!self.incremental))
-        });
+            .then(|| find_cursor(&self.cursor, &hashes(messages)))
+            .flatten();
         // Unread messages from before midnight are above today's divider.
-        let mut boundary = date.filter(|_| !resumed).map(|i| (i, "today_start"));
-        if let Some(i) = since
-            && boundary.is_none_or(|(index, _)| i >= index)
-        {
-            boundary = Some((i, "since"));
+        let day = self.day.filter(|_| !self.incremental || anchor.is_none());
+        let first = match day {
+            // The newest messages are from an earlier day.
+            Some((_, false)) => return Some((messages.len(), "today_start")),
+            Some((at, true)) => messages.iter().take_while(|(row, _)| *row > at).count(),
+            None => 0,
+        };
+        let since = self.since.and_then(|since| {
+            let early = |(_, m): &(usize, Message)| {
+                m.time.as_deref().and_then(message_minute).is_some_and(|t| t < since)
+            };
+            Some(first + messages[first..].iter().rposition(early)? + 1)
+        });
+        // A plain read shows the last-read message too.
+        let anchor = anchor.map(|at| at + usize::from(self.incremental));
+        [
+            day.map(|_| (first, "today_start")),
+            since.map(|at| (at, "since")),
+            anchor.map(|at| (at, "anchor")),
+        ]
+        .into_iter()
+        .flatten()
+        .max_by_key(|(at, _)| *at)
+    }
+
+    /// Nothing above the rows read so far can matter.
+    fn done(&self) -> bool {
+        if !self.complete() {
+            return false;
         }
-        if let Some(i) = anchor
-            && boundary.is_none_or(|(index, _)| i >= index)
-        {
-            self.found = true;
-            boundary = Some((i, "anchor"));
+        let messages = self.messages();
+        let Some((_, reason)) = self.boundary(&messages) else {
+            return false;
+        };
+        let newest_screen = self.incremental || self.since.is_some() || self.height() >= self.view;
+        // The clock times alone do not tell the day: go on to the divider above them.
+        if reason == "since" && self.day.is_none() {
+            return false;
         }
-        let start = boundary.map_or(0, |(i, _)| i);
-        self.rows = rows.into_iter().skip(start).map(|(_, row)| row).collect();
-        boundary.map(|(_, reason)| reason)
+        // The stored messages could repeat further up: read on until one that is not stored.
+        let settled = reason != "anchor"
+            || messages.first().is_some_and(|(_, m)| !self.cursor.contains(&hash(m)));
+        let kept = messages.len() >= CURSOR_MESSAGES
+            && hash(&messages[0].1) != hash(&messages[messages.len() - 1].1);
+        newest_screen && settled && kept
     }
 }
 
-/// Where the older view ends and the newer one begins, in pixels: near the middle of their
-/// overlap, and not through a line of either.
-fn seam<'a>(
-    from: f32,
-    to: f32,
-    covered: f32,
-    unit: f32,
-    lines: impl Iterator<Item = &'a Line>,
-) -> f32 {
-    let middle = (from + to) * 0.5;
-    let spans: Vec<_> = lines
-        .map(|line| (line.rect[1] * unit, (line.rect[1] + line.rect[3]) * unit))
-        .filter(|(top, bottom)| *bottom > from && *top < to)
-        .collect();
-    let end = (to - covered).max(middle);
-    (from.ceil() as i32..=end as i32)
-        .map(|y| y as f32)
-        .filter(|y| y - from >= 6.0)
-        .filter(|y| {
-            !spans
-                .iter()
-                .any(|(top, bottom)| top + 1.0 < *y && *y < bottom - 1.0)
-        })
-        .min_by(|a, b| (a - middle).abs().total_cmp(&(b - middle).abs()))
-        .unwrap_or(middle)
+fn hashes(messages: &[(usize, Message)]) -> Vec<String> {
+    messages.iter().map(|(_, message)| hash(message)).collect()
+}
+
+/// The cursor for the next read. One text repeated many times is kept to its first one.
+fn newest(messages: &[(usize, Message)]) -> Cursor {
+    let mut all = hashes(messages);
+    all.reverse();
+    let same = all.iter().take_while(|hash| **hash == all[0]).count();
+    all.truncate(CURSOR_MESSAGES.max(same + 1));
+    all
+}
+
+/// The date of a divider, recognized from its own strip of the window: KakaoTalk tells no text
+/// for it. `Ok(None)` when the strip holds no date, `Err` with the reason when it cannot be read.
+fn divider_day(
+    rows: &mut RoomRows,
+    index: usize,
+    window: &Window,
+    settings: &Settings,
+) -> std::result::Result<Option<Day>, &'static str> {
+    for _ in 0..3 {
+        rows.show(index).map_err(|_| "scroll_unavailable")?;
+        let place = rows.place(index);
+        let frame = native::capture_history(window).map_err(|_| "capture_unavailable")?;
+        let Some(place) = place.filter(|_| place == rows.place(index)) else {
+            continue; // The conversation moved meanwhile.
+        };
+        let strip = ocr::strip(&frame, window, place.origin.y, place.size.height);
+        let lines =
+            ocr::native_lines(&strip, settings.native_ocr_timeout_ms).ok_or(ocr::NATIVE_TIMEOUT)?;
+        return Ok(lines.iter().find_map(|line| divider(&line.text)));
+    }
+    Err("scroll_unavailable")
 }
 
 pub struct Sample {
@@ -485,221 +302,109 @@ pub struct Sample {
     pub note: Option<&'static str>,
 }
 
-/// One captured view.
-struct View {
-    crop: ocr::ConversationCrop,
-    frame_height: u32,
-    rows: Vec<PixelRow>,
-    /// Points hidden above and below it.
-    hidden: Option<(f64, f64)>,
-}
-
-impl View {
-    fn new(
-        frame: &RgbImage,
-        window: &Window,
-        p: &Profile,
-        scroll: Option<&native::HistoryScroll>,
-        scale: f64,
-    ) -> Result<Self> {
-        let crop = ocr::conversation_crop(frame, window, p)?;
-        Ok(Self {
-            rows: pixel_rows(&crop.pixels, scale),
-            crop,
-            frame_height: frame.height(),
-            hidden: scroll.and_then(native::HistoryScroll::hidden),
-        })
-    }
-
-    /// Pixel rows from the top of this view down to the top of the newer one.
-    fn above(&self, newer: &Self, scale: f64) -> Option<usize> {
-        if self.crop.pixels.width() != newer.crop.pixels.width() {
-            return None;
-        }
-        let shift = f64::from(newer.crop.top) - f64::from(self.crop.top);
-        let expected: Vec<_> = self
-            .hidden
-            .zip(newer.hidden)
-            .into_iter()
-            .flat_map(|(old, new)| [new.0 - old.0, old.1 - new.1])
-            .map(|points| points * scale + shift)
-            .collect();
-        offset(
-            &self.rows,
-            &newer.rows,
-            (COVERED * scale) as usize,
-            &expected,
-        )
-    }
-}
-
-/// Scroll up and capture the next older view that shares rows with `newer`, with its distance.
-fn older_view(
-    bar: &mut native::HistoryScroll,
-    newer: &View,
-    window: &Window,
-    p: &Profile,
-    scale: f64,
-) -> Result<std::result::Result<(View, usize), &'static str>> {
-    let height = f64::from(newer.crop.pixels.height()) / scale;
-    // Two covered strips' height stays shared, so whole lines remain above the covered one.
-    let step = (height - (height * 0.35).max(2.0 * COVERED)).max(height * 0.3);
-    match bar.page_up(step) {
-        Ok(true) => {}
-        Ok(false) => return Ok(Err("history_start")),
-        Err(_) => return Ok(Err("scroll_unavailable")),
-    }
-    for back in [step * 0.4, 0.0] {
-        let view = View::new(
-            &native::capture_history(window)?,
-            window,
-            p,
-            Some(bar),
-            scale,
-        )?;
-        if let Some(distance) = view.above(newer, scale) {
-            return Ok(Ok((view, distance)));
-        }
-        // A moving sticker can fill the shared rows; share more of them once.
-        if back > 0.0 && bar.page_back(back).is_err() {
-            return Ok(Err("scroll_unavailable"));
-        }
-    }
-    Ok(Err("unjoined_screen"))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "same read context as the single-screen path"
-)]
+/// Read a room from the text of its rows. Nothing when KakaoTalk exposes no message there.
+#[expect(clippy::too_many_arguments, reason = "the read context of one command")]
 pub fn read(
     window: &Window,
-    p: &Profile,
     settings: &Settings,
     dir: &Path,
     scope: &str,
     chat: &str,
     since: Option<u16>,
     incremental: bool,
-    watch: bool,
-    frame_hash: &mut Option<String>,
     timings: &mut BTreeMap<&'static str, u128>,
 ) -> Result<Option<Sample>> {
-    let mut scrollbar = native::HistoryScroll::new(window);
-    let scroll_ok = scrollbar.as_mut().is_some_and(|bar| bar.begin().is_ok());
     let started = Instant::now();
-    let frame = native::capture_history(window)?;
-    timings.insert("capture", started.elapsed().as_millis());
-    let newest_frame = digest(frame.as_raw());
-    if watch && frame_hash.as_ref() == Some(&newest_frame) {
+    let Some(mut rows) = RoomRows::new(window) else {
         return Ok(None);
-    }
-    let date = today()?;
+    };
+    let Some(view) = rows.view_height().filter(|height| *height > 0.0) else {
+        return Ok(None);
+    };
     let key = digest(format!("{scope}\0{chat}").as_bytes());
-    let mut cursor = state_file(dir, &format!("last-{key}"))?;
+    let mut file = state_file(dir, &format!("last-{key}"))?;
     let mut old = String::new();
-    (&mut cursor).take(1024).read_to_string(&mut old)?;
-    let started = Instant::now();
-    let scale = f64::from(frame.height()) / f64::from(window.rect[3].max(1));
-    let mut view = View::new(&frame, window, p, scrollbar.as_ref(), scale)?;
-    let size = view.crop.pixels.dimensions();
-    let mut history = History {
-        settings,
-        today: date,
+    (&mut file).take(2048).read_to_string(&mut old)?;
+    let mut scan = Scan {
         since,
+        incremental,
         cursor: parse_cursor(&old),
         stored: !old.is_empty(),
-        incremental,
-        found: old.is_empty(),
+        view,
         rows: vec![],
-        size,
-        points: (
-            (f64::from(size.0) / scale) as f32,
-            (f64::from(size.1) / scale) as f32,
-        ),
-        lines: vec![],
-        top: 0.0,
+        day: None,
     };
-    let mut newest = Cursor::new();
-    let mut first = vec![];
-    let (mut screens, mut stop, mut note) = (0, "screen_limit", None);
-    let mut scan = || -> Result<()> {
-        let mut distance = None;
-        loop {
-            let scroll = scrollbar.as_ref();
-            let lines =
-                ocr::mac_history_lines(&view.crop, view.frame_height, window, settings, scroll);
-            screens += 1;
-            let lines = match lines {
-                Ok(lines) => lines,
+    let scrolls = rows.begin();
+    let mut note = None;
+    let stop = loop {
+        if scan.done() {
+            break "";
+        }
+        let rows_read = scan.rows.len();
+        // The oldest message still needs its sender, whose name is a few rows further up.
+        if (rows_read >= MAX_ROWS || scan.height() >= MAX_SCREENS * view)
+            && (scan.complete() || rows_read >= 2 * MAX_ROWS)
+        {
+            break "screen_limit";
+        }
+        let Some(row) = rows.next() else {
+            if rows.at_start() {
+                break "history_start";
+            }
+            match rows.load_older() {
+                Ok(true) if scrolls => continue,
+                Ok(false) => break "unjoined_screen",
+                _ => break "scroll_unavailable",
+            }
+        };
+        let index = row.index;
+        let divider = row.row == Row::Divider && scan.needs_day();
+        scan.rows.push(row);
+        if divider {
+            let started = Instant::now();
+            let day = divider_day(&mut rows, index, window, settings);
+            timings.insert("divider", started.elapsed().as_millis());
+            match day {
+                Ok(Some(day)) => scan.day = Some((scan.rows.len() - 1, day == today()?)),
+                Ok(None) => {}
                 Err(reason) => {
-                    (stop, note) = (reason, Some(reason));
-                    return Ok(());
-                }
-            };
-            let covered = (COVERED * scale) as usize;
-            let height = view.crop.pixels.height();
-            history.add(lines, distance.map(|rows| (rows, height, covered)));
-            let boundary = history.boundary();
-            if screens == 1 {
-                newest = newest_lines(&history.lines, history.points);
-                first = history.newest_view();
-            }
-            if let Some(reason) = boundary {
-                stop = reason;
-                return Ok(());
-            }
-            if screens == MAX_SCREENS {
-                return Ok(());
-            }
-            let Some(bar) = scrollbar.as_mut().filter(|_| scroll_ok) else {
-                stop = "scroll_unavailable";
-                return Ok(());
-            };
-            match older_view(bar, &view, window, p, scale)? {
-                Ok((older, rows)) => (view, distance) = (older, Some(rows)),
-                Err(reason) => {
-                    stop = reason;
-                    return Ok(());
+                    note = Some(reason);
+                    break reason;
                 }
             }
         }
     };
-    let scanned = scan();
-    if let Some(scrollbar) = scrollbar {
-        scrollbar.finish()?;
-    }
-    scanned?;
+    rows.finish()?;
     timings.insert("history", started.elapsed().as_millis());
-    if stop == "unjoined_screen" {
-        // The messages between this read and the last one were not seen.
-        history.found = !history.stored;
+
+    let messages = scan.messages();
+    if messages.is_empty() {
+        return Ok(None);
     }
-    if !newest.is_empty()
-        && note.is_none()
-        && stop != "unjoined_screen"
-        && (!incremental || history.found)
-        && (stop != "today_start" || !history.rows.is_empty())
-    {
-        save(&mut cursor, &write_cursor(&newest))?;
-        if watch {
-            *frame_hash = Some(newest_frame);
-        }
-    }
-    let anchor_found = history.found || (screens == 1 && stop == "no_visible_messages");
-    let rows = if incremental && !anchor_found {
-        vec![]
-    } else if !incremental && since.is_none() && history.rows.len() < first.len() {
+    let boundary = scan.boundary(&messages);
+    let anchor_found = !scan.stored || boundary.is_some_and(|(_, reason)| reason == "anchor");
+    let mut start = boundary.map_or(0, |(at, _)| at);
+    if incremental && !anchor_found {
+        start = messages.len();
+    } else if !incremental && since.is_none() {
         // A plain read shows at least the newest screen, also in a room quiet today.
-        first
-    } else {
-        history.rows
-    };
+        let above = |(at, _): &&(usize, Message)| scan.rows[*at].bottom >= view;
+        start = start.min(messages.iter().take_while(above).count());
+    }
+    let newest = newest(&messages);
+    let height = scan.height();
+    let messages: Vec<_> = messages.into_iter().skip(start).map(|(_, m)| m).collect();
+    // Messages that were neither shown nor read before stay unread.
+    if if incremental { anchor_found } else { !messages.is_empty() } {
+        save(&mut file, &format!("v3 {}", newest.join(" ")))?;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // At most a few screens.
+    let screens = (height / view).ceil().max(1.0) as usize;
     Ok(Some(Sample {
-        rows,
+        rows: messages,
         anchor_found,
         screens,
-        stop,
+        stop: boundary.map_or(stop, |(_, reason)| reason),
         note,
     }))
 }
@@ -707,261 +412,185 @@ pub fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Rgb;
 
-    const TODAY: Day = (2026, 12, 18);
-    const POINTS: (f32, f32) = (400.0, 500.0);
-
-    /// A conversation `height` pixels long with a different "text" every 30 rows.
-    fn conversation(height: u32) -> RgbImage {
-        RgbImage::from_fn(384, height, |x, y| {
-            let line = y / 30;
-            let ink = y % 30 < 14
-                && (40..300).contains(&x)
-                && digest(&[(x / 4) as u8, line as u8, (y % 30 / 2) as u8]).as_bytes()[0] < b'6';
-            Rgb([if ink { 20 } else { 180 }; 3])
-        })
+    fn said(from: Sender, time: Option<&str>, text: &str) -> Row {
+        let (time, texts) = (time.map(str::to_string), vec![text.to_string()]);
+        Row::Message { from, time, texts }
     }
-    fn view(conversation: &RgbImage, top: u32, height: u32) -> RgbImage {
-        image::imageops::crop_imm(conversation, 0, top, 384, height).to_image()
+    fn name(name: &str) -> Sender {
+        Sender::Name(name.into())
     }
-    fn distance(older: &RgbImage, newer: &RgbImage, expected: &[f64]) -> Option<usize> {
-        offset(
-            &pixel_rows(older, 1.0),
-            &pixel_rows(newer, 1.0),
-            55,
-            expected,
-        )
+    /// Message `n` of a room, one a minute.
+    fn number(n: usize) -> Row {
+        let time = format!("오전 10:{n:02}");
+        said(name(&format!("sender{}", n % 3)), Some(&time), &format!("message {n}"))
     }
-
-    #[test]
-    fn finds_the_distance_from_the_pixels_also_when_the_scrollbar_is_wrong() {
-        let all = conversation(1200);
-        let (mut older, newer) = (view(&all, 300, 400), view(&all, 547, 400));
-        assert_eq!(distance(&older, &newer, &[247.0]), Some(247));
-        assert_eq!(distance(&older, &newer, &[389.0, 101.0]), Some(247));
-        // The preview of a new message covers the lower edge, the scrollbar thumb moves.
-        for y in 350..390 {
-            for x in 100..280 {
-                older.put_pixel(x, y, Rgb([255; 3]));
-            }
-        }
-        for y in 20..60 {
-            older.put_pixel(378, y, Rgb([0; 3]));
-        }
-        assert_eq!(distance(&older, &newer, &[]), Some(247));
-    }
-
-    #[test]
-    fn does_not_join_views_without_shared_content() {
-        let all = conversation(1200);
-        assert_eq!(
-            distance(&view(&all, 0, 400), &view(&all, 600, 400), &[260.0]),
-            None
-        );
-        let blank = RgbImage::from_pixel(384, 400, Rgb([180; 3]));
-        assert_eq!(distance(&blank, &blank, &[260.0]), None);
-    }
-
-    #[test]
-    fn the_scrollbar_decides_between_equal_places_and_nothing_else_does() {
-        // The same line again and again: every 30 rows look alike.
-        let line = conversation(30);
-        let same = RgbImage::from_fn(384, 400, |x, y| *line.get_pixel(x, y % 30));
-        assert_eq!(distance(&same, &same, &[240.0]), Some(240));
-        assert_eq!(distance(&same, &same, &[251.0]), None);
-    }
-
-    fn line(text: &str, x: f32, y: f32, w: f32) -> Line {
-        Line {
-            text: text.into(),
-            rect: [x, y, w, 0.04],
-            score: None,
-        }
-    }
-    /// Message `n` of a room: a label, a text and its time, 0.2 of a view apart.
-    fn message(n: i32, top: i32) -> [Line; 3] {
-        let y = (n - top) as f32 * 0.2;
-        [
-            line(&format!("sender{}", n % 3), 0.14, y + 0.01, 0.2),
-            line(&format!("message number {n}"), 0.17, y + 0.07, 0.4),
-            line(&format!("10:{n:02}"), 0.6, y + 0.08, 0.1),
-        ]
-    }
-    fn lines(from: i32, to: i32, top: i32) -> Vec<Line> {
-        (from..to).flat_map(|n| message(n, top)).collect()
-    }
-    fn history<'a>(settings: &'a Settings, cursor: Cursor, incremental: bool) -> History<'a> {
-        History {
-            settings,
-            today: TODAY,
+    /// `rows` are oldest first, 100 points each.
+    fn scan(rows: Vec<Row>, cursor: &[String], incremental: bool) -> Scan {
+        let mut top = 0.0;
+        let place = |(index, row)| {
+            top += 100.0;
+            PlacedRow { row, index, top, bottom: top - 100.0 }
+        };
+        Scan {
             since: None,
-            stored: !cursor.is_empty(),
-            found: cursor.is_empty(),
-            cursor,
             incremental,
-            rows: vec![],
-            size: (1000, 1000),
-            points: POINTS,
-            lines: vec![],
-            top: 0.0,
+            cursor: cursor.to_vec(),
+            stored: !cursor.is_empty(),
+            view: 400.0,
+            rows: rows.into_iter().enumerate().rev().map(place).collect(),
+            day: None,
         }
     }
-    fn texts(history: &History<'_>) -> Vec<String> {
-        history.rows.iter().map(|row| row.text.clone()).collect()
+    fn texts(scan: &Scan) -> (Vec<String>, &'static str) {
+        let messages = scan.messages();
+        let (start, reason) = scan.boundary(&messages).unwrap_or((0, ""));
+        (messages.into_iter().skip(start).map(|(_, m)| m.text).collect(), reason)
     }
-    fn numbers(range: std::ops::Range<i32>) -> Vec<String> {
-        range.map(|n| format!("message number {n}")).collect()
+    fn cursor(rows: Vec<Row>) -> Cursor {
+        newest(&scan(rows, &[], false).messages())
     }
-
-    #[test]
-    fn joined_views_keep_each_line_once_and_drop_what_covers_the_seam() {
-        let settings = Settings::default();
-        let mut history = history(&settings, vec![], false);
-        history.add(lines(20, 25, 20), None);
-        assert_eq!(history.boundary(), None);
-        // Three messages older; the newest line is hidden behind the preview of a new message.
-        let mut older = lines(17, 22, 17);
-        older.retain(|l| l.rect[1] < 0.86);
-        older.push(line("somebody new text", 0.36, 0.9, 0.36));
-        history.add(older, Some((600, 1000, 110)));
-        assert_eq!(history.boundary(), None);
-        assert_eq!(texts(&history), numbers(17..25));
-        assert_eq!(history.rows[0].sender.as_deref(), Some("sender2"));
-        assert_eq!(history.rows[7].time.as_deref(), Some("10:24"));
-        history.add(lines(14, 19, 14), Some((600, 1000, 110)));
-        history.since = Some(10 * 60 + 16);
-        assert_eq!(history.boundary(), Some("since"));
-        assert_eq!(texts(&history), numbers(16..25));
+    fn numbers(range: std::ops::Range<usize>) -> Vec<String> {
+        range.map(|n| format!("message {n}")).collect()
     }
 
     #[test]
-    fn the_seam_does_not_cut_a_line() {
-        let lines = [line("a", 0.1, 0.78, 0.2), line("b", 0.1, 0.83, 0.2)];
-        let y = seam(600.0, 1000.0, 110.0, 1000.0, lines.iter());
-        assert!((820.0..=831.0).contains(&y) || y <= 781.0, "{y}");
+    fn a_run_shares_its_sender_and_the_time_of_a_minute() {
+        let mut scan = scan(
+            vec![
+                said(Sender::Above, Some("오전 9:58"), "cut"),
+                said(name("민수"), None, "a"),
+                Row::Other,
+                said(Sender::Above, Some("오전 9:59"), "b"),
+                said(Sender::Above, None, "c"),
+                said(Sender::Me, None, "d"),
+                said(Sender::Me, Some("오전 10:00"), "e"),
+                said(name("영희"), None, "f"),
+                Row::Divider,
+                said(name("영희"), Some("오전 10:01"), "g"),
+            ],
+            &[],
+            false,
+        );
+        scan.day = Some((1, true));
+        let rows: Vec<_> = scan
+            .messages()
+            .into_iter()
+            .map(|(_, m)| (m.sender.unwrap(), m.time.unwrap_or_default(), m.text))
+            .collect();
+        let expected = [
+            ("other", "오전 9:58", "cut"),
+            ("민수", "오전 9:59", "a"),
+            ("민수", "오전 9:59", "b"),
+            ("민수", "", "c"),
+            ("me", "오전 10:00", "d"),
+            ("me", "오전 10:00", "e"),
+            ("영희", "", "f"),
+            ("영희", "오전 10:01", "g"),
+        ];
+        assert_eq!(rows, expected.map(|(a, b, c)| (a.into(), b.into(), c.into())));
+        assert_eq!(texts(&scan), (vec!["g".to_string()], "today_start"));
     }
 
     #[test]
-    fn the_cursor_is_found_at_another_scroll_position() {
-        let settings = Settings::default();
-        let cursor = newest_lines(&lines(17, 22, 17), POINTS);
-        assert_eq!(cursor.len(), CURSOR_LINES);
-        let stored = write_cursor(&cursor);
-        assert!(!stored.contains("message"));
-        let mut history = history(&settings, parse_cursor(&stored), true);
-        history.add(lines(22, 27, 22), None);
-        assert_eq!(history.boundary(), None);
-        assert!(!history.found);
-        let mut older = lines(19, 24, 19);
-        // Three lines are recognized differently this time, one of them the last-read one.
-        for (i, text) in [
-            (7, "message numbar 21"),
-            (4, "massage number 20"),
-            (3, "sendor2"),
-        ] {
-            older[i].text = text.into();
-        }
-        history.add(older, Some((600, 1000, 110)));
-        assert_eq!(history.boundary(), Some("anchor"));
-        assert!(history.found);
-        assert_eq!(texts(&history), numbers(22..27));
-    }
-
-    #[test]
-    fn an_asked_time_is_not_cut_short_by_the_last_read_line() {
-        let settings = Settings::default();
-        let view = lines(17, 22, 17);
-        let cursor = newest_lines(&view, POINTS);
-        let mut asked = history(&settings, cursor.clone(), false);
-        asked.since = Some(10 * 60 + 19);
-        asked.add(view.clone(), None);
-        assert_eq!(asked.boundary(), Some("since"));
-        assert_eq!(texts(&asked), numbers(19..22));
-        let mut both = history(&settings, cursor, true);
-        both.since = Some(10 * 60 + 19);
-        both.add(view, None);
-        assert_eq!(both.boundary(), Some("anchor"));
-        assert!(both.rows.is_empty());
-    }
-
-    #[test]
-    fn a_later_message_without_its_own_time_starts_after_the_cursor() {
-        let settings = Settings::default();
-        let before = lines(17, 22, 17);
-        let mut history = history(&settings, newest_lines(&before, POINTS), true);
-        // KakaoTalk shows one time under messages of the same minute: the last-read one lost it.
-        let mut now = before;
-        now.pop();
-        now.push(line("one more", 0.17, 0.95, 0.2));
-        now.push(line("10:21", 0.4, 0.96, 0.1));
-        history.add(now, None);
-        assert_eq!(history.boundary(), Some("anchor"));
-        assert_eq!(texts(&history), ["one more"]);
-    }
-
-    #[test]
-    fn an_old_or_unknown_cursor_is_not_found_and_repeated_text_is_not_skipped() {
+    fn the_cursor_is_found_below_new_deleted_and_edited_messages() {
+        let stored = cursor((0..20).map(number).collect());
+        assert_eq!(stored.len(), CURSOR_MESSAGES);
+        let written = format!("v3 {}", stored.join(" "));
+        assert_eq!(parse_cursor(&written), stored);
+        let all = |n: usize| (5..n).map(number).collect::<Vec<_>>();
+        assert_eq!(texts(&scan(all(23), &stored, true)), (numbers(20..23), "anchor"));
+        assert_eq!(texts(&scan(all(20), &stored, true)), (vec![], "anchor"));
+        let mut deleted = all(23);
+        deleted.remove(12);
+        deleted[10] = said(name("sender0"), Some("오전 10:15"), "edited");
+        assert_eq!(texts(&scan(deleted, &stored, true)), (numbers(20..23), "anchor"));
+        // The last-read message itself was deleted.
+        let mut gone = all(23);
+        gone.remove(14);
+        assert_eq!(texts(&scan(gone, &stored, true)), (numbers(20..23), "anchor"));
+        // Another part of the room, and cursors of older versions.
+        assert_eq!(texts(&scan((30..50).map(number).collect(), &stored, true)).1, "");
+        assert!(parse_cursor("v2 0123,0,64,20,600,20261224").is_empty());
         assert!(parse_cursor(&"a".repeat(64)).is_empty());
-        let settings = Settings::default();
-        let mut old = history(&settings, parse_cursor(&"a".repeat(64)), true);
-        old.found = false;
-        old.add(lines(17, 22, 17), None);
-        assert_eq!(old.boundary(), None);
-        assert!(!old.found);
-        // Ten equal lines, eight of them read: the first place that fits is taken.
-        let same = |n: i32| -> Vec<Line> {
-            (0..n)
-                .map(|i| line("same", 0.17, i as f32 * 0.05, 0.2))
-                .collect()
-        };
-        let cursor = newest_lines(&same(8), POINTS);
-        let y = find_cursor(&cursor, &stable_lines(&same(10), POINTS)).unwrap();
-        assert!(y <= (7.0 * 0.05 + 0.021) * POINTS.1, "{y}");
-        // A notice repeated every hour: the read one is further up, and this is a later one.
-        let hourly = |hour: i32| {
-            let mut all = same(8);
-            all.push(line(&format!("{hour}:00"), 0.5, 0.41, 0.1));
-            all
-        };
-        let cursor = newest_lines(&hourly(9), POINTS);
-        assert!(find_cursor(&cursor, &stable_lines(&hourly(9), POINTS)).is_some());
-        assert!(find_cursor(&cursor, &stable_lines(&hourly(10), POINTS)).is_none());
-        let cursor = newest_lines(&same(8), POINTS);
-        // Other text of the same shape is another conversation.
-        let mut other = same(8);
-        for (i, line) in other.iter_mut().enumerate() {
-            line.text = format!("some{i}");
-        }
-        assert!(find_cursor(&cursor, &stable_lines(&other, POINTS)).is_none());
     }
 
     #[test]
-    fn dividers_bound_a_plain_read_and_not_the_way_back_to_the_cursor() {
-        let settings = Settings::default();
-        let with_divider = |day: &str| {
-            let mut all = lines(17, 22, 17);
-            all.push(line(day, 0.35, 0.58, 0.3));
-            all
+    fn a_new_message_in_the_same_minute_takes_the_time_and_not_the_place() {
+        let start = |last: Row| (0..8).map(number).chain([last]).collect::<Vec<_>>();
+        let stored = cursor(start(said(name("민수"), Some("오전 10:30"), "a")));
+        let mut now = start(said(name("민수"), None, "a"));
+        now.push(said(Sender::Above, Some("오전 10:30"), "b"));
+        assert_eq!(texts(&scan(now, &stored, true)), (vec!["b".to_string()], "anchor"));
+    }
+
+    #[test]
+    fn a_repeated_text_is_shown_again_rather_than_skipped() {
+        let same = |n: usize| {
+            let mut rows: Vec<_> = (0..4).map(number).collect();
+            rows.push(said(name("민수"), None, "ㅋㅋ"));
+            rows.extend((1..n).map(|_| said(Sender::Above, None, "ㅋㅋ")));
+            rows
         };
-        let mut plain = history(&settings, vec![], false);
-        plain.add(with_divider("2026년 12월 18일 금요일"), None);
-        assert_eq!(plain.boundary(), Some("today_start"));
-        assert_eq!(texts(&plain), numbers(20..22));
-        // Yesterday's divider and none after it: today has no messages.
-        let mut quiet = history(&settings, vec![], false);
-        quiet.add(with_divider("2026년 12월 17일 목요일"), None);
-        assert_eq!(quiet.boundary(), Some("today_start"));
-        assert!(quiet.rows.is_empty());
-        // The last read ended before midnight: what came after it is unread.
-        let cursor = newest_lines(&lines(17, 19, 17), POINTS);
-        for day in ["2026년 12월 18일 금요일", "2026년 12월 17일 목요일"] {
-            let mut resumed = history(&settings, cursor.clone(), true);
-            resumed.add(with_divider(day), None);
-            assert_eq!(resumed.boundary(), Some("anchor"));
-            assert!(resumed.found);
-            assert_eq!(texts(&resumed), numbers(19..22));
-        }
+        let new = |n: usize| (vec!["ㅋㅋ".to_string(); n], "anchor");
+        assert_eq!(texts(&scan(same(3), &cursor(same(1)), true)), new(2));
+        assert_eq!(texts(&scan(same(12), &cursor(same(10)), true)), new(2));
+        // Only the newest ones are read yet: they fit, but may not be the ones stored.
+        let mut part = scan(same(12), &cursor(same(10)), true);
+        part.rows.truncate(11);
+        assert!(!part.done());
+        assert!(scan(same(12), &cursor(same(10)), true).done());
+        // The same text alone, among other messages, is not the place.
+        let mut other: Vec<_> = (20..30).map(number).collect();
+        other.push(said(name("민수"), None, "ㅋㅋ"));
+        assert_eq!(texts(&scan(other, &cursor(same(1)), true)).1, "");
+    }
+
+    #[test]
+    fn midnight_ends_a_plain_read_and_not_the_way_back_to_the_cursor() {
+        let mut rows: Vec<_> = (0..20).map(number).collect();
+        rows.insert(16, Row::Divider);
+        let mut plain = scan(rows, &[], false);
+        assert!(plain.needs_day());
+        plain.day = Some((4, true));
+        assert_eq!(texts(&plain), (numbers(16..20), "today_start"));
+        plain.day = Some((4, false));
+        assert_eq!(texts(&plain), (vec![], "today_start"));
+        let stored = cursor((0..14).map(number).collect());
+        let mut resumed = scan((0..20).map(number).collect(), &stored, true);
+        resumed.rows.insert(4, PlacedRow { row: Row::Divider, index: 0, top: 0.0, bottom: 0.0 });
+        assert!(!resumed.needs_day());
+        assert_eq!(texts(&resumed), (numbers(14..20), "anchor"));
+    }
+
+    #[test]
+    fn an_asked_time_is_not_cut_short_by_the_last_read_message() {
+        let all = || (0..20).map(number).collect::<Vec<_>>();
+        let stored = cursor(all());
+        let mut asked = scan(all(), &stored, false);
+        asked.since = Some(10 * 60 + 17);
+        assert_eq!(texts(&asked), (numbers(17..20), "since"));
+        // Those times may be of an earlier day: only the divider above them tells.
+        assert!(!asked.done());
+        asked.day = Some((19, true));
+        assert!(asked.done());
+        asked.day = Some((19, false));
+        assert_eq!(texts(&asked), (vec![], "today_start"));
+        let mut both = scan(all(), &stored, true);
+        both.since = Some(10 * 60 + 17);
+        assert_eq!(texts(&both), (vec![], "anchor"));
+        // A plain read shows the last-read message too.
+        assert_eq!(texts(&scan(all(), &stored, false)), (numbers(19..20), "anchor"));
+    }
+
+    #[test]
+    fn a_read_goes_on_to_the_name_of_the_oldest_sender() {
+        let mut rows: Vec<_> = (0..20).map(number).collect();
+        rows[8] = said(Sender::Above, Some("오전 10:08"), "message 8");
+        let stored = cursor((0..18).map(number).collect());
+        let mut part = scan(rows, &stored, true);
+        part.rows.truncate(12);
+        assert!(!part.complete() && !part.done());
     }
 
     #[test]

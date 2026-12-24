@@ -4,12 +4,14 @@ config:
     htmlLabels: false
 ---
 flowchart TD
-  A[kakaocli command] --> B{platform}
-  B -->|macOS / Windows| C[Window capture<br/>ScreenCaptureKit<br/>PrintWindow]
-  B -->|--android| D[adb uiautomator<br/>UI nodes<br/>+ screenshot]
-  C --> E[OCR chain<br/>Apple Vision<br/>RapidOCR / Gemini]
-  D --> F[Room resolve<br/>exact / prefix<br/>initials / Jev<br/>Gemini Decision]
-  E --> F
-  F --> G[Draft guard<br/>exact room<br/>empty composer<br/>screen unlocked]
-  G --> H[Send<br/>verified paste<br/>share picker]
-  H --> I[Read-back report<br/>enter_dispatched<br/>appeared]
+  A[kakaocli command] --> F[Find the room<br/>exact / prefix / initials<br/>stops if unclear]
+  F --> B{read}
+  B -->|macOS| M[KakaoTalk text<br/>macOS Accessibility]
+  B -->|Windows| C[Window capture<br/>on-device OCR]
+  B -->|--android| D[UI nodes<br/>adb]
+  M --> R[time sender: text<br/>text / JSON]
+  C --> R
+  D --> R
+  F -->|send| G[Draft guard<br/>exact room<br/>empty composer<br/>screen unlocked]
+  G --> H[Send]
+  H --> I[Read the room again<br/>to verify delivery]

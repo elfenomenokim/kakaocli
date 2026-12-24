@@ -68,9 +68,14 @@ unsafe extern "C" {
         name: &CFString,
         out: *mut *mut CFType,
     ) -> i32;
+    fn AXUIElementCopyMultipleAttributeValues(
+        element: &CFType,
+        names: &CFArray,
+        options: u32,
+        out: &mut *mut CFArray,
+    ) -> i32;
     fn AXUIElementPerformAction(element: *const CFType, name: &CFString) -> i32;
     fn AXUIElementSetAttributeValue(element: &CFType, name: &CFString, value: &CFType) -> i32;
-    fn AXUIElementIsAttributeSettable(element: &CFType, name: &CFString, settable: &mut u8) -> i32;
     #[link_name = "AXValueGetValue"]
     fn ax_value_get_value(value: &CFType, kind: u32, out: *mut c_void) -> bool;
     fn AXValueGetTypeID() -> usize;
@@ -88,10 +93,11 @@ fn workspace() -> Retained<NSWorkspace> {
 }
 /// NSWorkspace learns of a change of the front app only through the run loop, which a command
 /// line tool does not run: without this it keeps naming the app that was in front at first.
-fn refresh_front_app() {
+fn front_app() -> Option<Retained<NSRunningApplication>> {
     unsafe {
         CFRunLoopRunInMode(&CFString::from_str("kCFRunLoopDefaultMode"), 0.01, 0);
     }
+    workspace().frontmostApplication()
 }
 pub fn running() -> bool {
     apps().count() != 0
@@ -151,8 +157,7 @@ fn enumerate_windows(include_untitled: bool) -> Result<Vec<Window>> {
         kCGNullWindowID,
     )
     .context("CoreGraphics did not expose windows in this session")?;
-    let front = workspace()
-        .frontmostApplication()
+    let front = front_app()
         .map(|a| a.processIdentifier());
     let mut result: Vec<Window> = Vec::new();
     for i in 0..list.count() {
@@ -609,15 +614,14 @@ fn ax_string(e: &CFType, key: &str) -> Option<String> {
 mod room_list;
 pub use room_list::unlock;
 pub use room_list::{
-    HistoryScroll, account, close_window, composer_point, conversation_bounds, list_index,
-    login_click, login_controls, login_fill, open_indexed,
+    PlacedRow, RoomRows, Row, Sender, account, close_window, composer_point, conversation_bounds,
+    list_index, login_click, login_controls, login_fill, open_indexed,
 };
 
 fn focus_edit(app: &CFType, w: &Window) -> Result<CFRetained<CFType>> {
     ensure!(
         is_unlocked() == Some(true)
-            && workspace()
-                .frontmostApplication()
+            && front_app()
                 .is_some_and(|a| a.processIdentifier() == i32::try_from(w.pid).unwrap_or_default()),
         "screen or app focus changed; stopped"
     );
@@ -643,8 +647,7 @@ struct Foreground {
 impl Drop for Foreground {
     fn drop(&mut self) {
         if is_unlocked() == Some(true)
-            && workspace()
-                .frontmostApplication()
+            && front_app()
                 .is_some_and(|x| x.processIdentifier() == self.pid)
             && let Some(old) = &self.previous
             && old.processIdentifier() != self.pid
@@ -658,7 +661,7 @@ pub fn send(w: &Window, text: &str, idle: u64) -> Result<()> {
     guard(idle)?;
     let pid = i32::try_from(w.pid).unwrap_or_default();
     let _front = Foreground {
-        previous: workspace().frontmostApplication(),
+        previous: front_app(),
         pid,
     };
     let app = apps()
@@ -679,8 +682,7 @@ pub fn send(w: &Window, text: &str, idle: u64) -> Result<()> {
         .context("open the exact KakaoTalk conversation before sending")?;
     ensure!(
         app.activateWithOptions(NSApplicationActivationOptions::empty())
-            || workspace()
-                .frontmostApplication()
+            || front_app()
                 .is_some_and(|x| x.processIdentifier() == pid),
         "could not activate KakaoTalk"
     );

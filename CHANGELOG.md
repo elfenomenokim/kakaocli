@@ -6,6 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-24
+
+### Changed
+
+- macOS `read` takes the exact text, sender and time of every message from the Accessibility tree of
+  the room window instead of recognizing screenshots. It covers the rows KakaoTalk has loaded, up to
+  eight screens or 60 rows, and scrolls only to load older rows or to read a date divider, whose date
+  KakaoTalk does not give as text. `provider` is `kakaotalk-accessibility`; the other JSON fields
+  keep their names. Each bubble is one message.
+- Replies start with `[답장]`, a shared file is `[파일] name`. The quoted message of a reply and the
+  title of a link preview are not given by KakaoTalk and are left out, as are join and leave notices.
+- When KakaoTalk exposes no message text, one screen is read by OCR and `note` says so. Joining
+  several screenshots by their pixels is gone.
+- The macOS `--since-last` and `--watch` position is a hash for each of the last eight messages. A
+  position saved by 0.1.10 or older is not recognized: `--since-last` reports `anchor_found: false`
+  and changes nothing until a plain `read` stores a new one. `--since-last` goes on past midnight.
+
+### Fixed
+
+- macOS no longer mixes the lettering of a photo into the messages. Photos and emoticons come out as
+  `[사진]` or `[이모티콘]` with their sender.
+- macOS notices that KakaoTalk came to the front also in `login --activate`, `send` and the room list; a
+  sign-in ended with "focus the KakaoTalk login confirmation first" while it was already in front.
+- macOS waits up to four seconds, not one, for the KakaoTalk main window to come to the front.
+
 ## [0.1.10] - 2026-12-24
 
 ### Changed

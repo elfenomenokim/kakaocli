@@ -32,18 +32,18 @@ fn content(e: &CFType) -> Option<String> {
         .filter(|s| !s.is_empty())
         .or_else(|| ax_string(e, "AXTitle").filter(|s| !s.is_empty()))
 }
-fn ax_rect(e: &CFType) -> Option<CGRect> {
-    unsafe fn get<T: Default>(e: &CFType, key: &str, kind: u32) -> Option<T> {
-        let value = ax_get(e, key)?;
-        if CFGetTypeID(Some(&value)) != unsafe { AXValueGetTypeID() } {
-            return None;
-        }
-        let mut out = T::default();
-        unsafe { ax_value_get_value(&value, kind, (&mut out as *mut T).cast()) }.then_some(out)
+/// A point (kind 1) or a size (kind 2) from an AXValue.
+fn ax_value<T: Default>(value: &CFType, kind: u32) -> Option<T> {
+    if CFGetTypeID(Some(value)) != unsafe { AXValueGetTypeID() } {
+        return None;
     }
+    let mut out = T::default();
+    unsafe { ax_value_get_value(value, kind, (&mut out as *mut T).cast()) }.then_some(out)
+}
+fn ax_rect(e: &CFType) -> Option<CGRect> {
     Some(CGRect {
-        origin: unsafe { get(e, "AXPosition", 1)? },
-        size: unsafe { get(e, "AXSize", 2)? },
+        origin: ax_value(&*ax_get(e, "AXPosition")?, 1)?,
+        size: ax_value(&*ax_get(e, "AXSize")?, 2)?,
     })
 }
 fn center(rect: CGRect) -> CGPoint {
@@ -100,11 +100,9 @@ fn app_ax(main: &Window) -> Result<CFRetained<CFType>> {
     }
 }
 fn focused(ax: &CFType, main: &CFType, pid: i32) -> Result<()> {
-    refresh_front_app();
     ensure!(
         is_unlocked() == Some(true)
-            && workspace()
-                .frontmostApplication()
+            && front_app()
                 .is_some_and(|r| r.processIdentifier() == pid)
             && ax_get(ax, "AXFocusedWindow").is_some_and(|w| *w == *main),
         "KakaoTalk main window is not the active window; stopped opening"
@@ -115,7 +113,7 @@ fn raise(ax: &CFType, main: &CFType, pid: i32, idle: u64) -> Result<Foreground> 
     navigation_guard(idle)?;
     ensure!(ax_allowed(), "enable Accessibility to navigate KakaoTalk");
     let previous = Foreground {
-        previous: workspace().frontmostApplication(),
+        previous: front_app(),
         pid,
     };
     let a = apps()
@@ -127,15 +125,15 @@ fn raise(ax: &CFType, main: &CFType, pid: i32, idle: u64) -> Result<Foreground> 
         unsafe { AXUIElementPerformAction(main, &CFString::from_str("AXRaise")) } == 0,
         "could not raise KakaoTalk main window"
     );
-    for _ in 0..25 {
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(4) {
         if focused(ax, main, pid).is_ok() {
             return Ok(previous);
         }
         sleep(Duration::from_millis(40));
         // Coming from another app, KakaoTalk activates with the room window it last had in
         // front, after the raise above; the main window has to be raised again then.
-        if workspace()
-            .frontmostApplication()
+        if front_app()
             .is_some_and(|a| a.processIdentifier() == pid)
         {
             let _ = unsafe { AXUIElementPerformAction(main, &CFString::from_str("AXRaise")) };
@@ -438,11 +436,18 @@ pub fn login_fill(
             .find(|a| a.processIdentifier() == pid)
             .context("KakaoTalk is no longer running")?;
         app.activateWithOptions(NSApplicationActivationOptions::empty());
+        for _ in 0..50 {
+            if front_app()
+                .is_some_and(|a| a.processIdentifier() == pid)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(40));
+        }
         sleep(Duration::from_millis(90));
         ensure!(
             is_unlocked() == Some(true)
-                && workspace()
-                    .frontmostApplication()
+                && front_app()
                     .is_some_and(|a| a.processIdentifier() == pid)
                 && ax_get(&ax, "AXFocusedWindow")
                     .is_some_and(|active| *active == **sheet || *active == *win),
@@ -530,9 +535,8 @@ pub fn login_click(window: &Window, _xy: [f64; 2], idle: u64, activate: bool) ->
             .context("KakaoTalk exited")?;
         app.activateWithOptions(NSApplicationActivationOptions::empty());
         let _ = unsafe { AXUIElementPerformAction(&*win, &CFString::from_str("AXRaise")) };
-        for _ in 0..25 {
-            let front = workspace()
-                .frontmostApplication()
+        for _ in 0..50 {
+            let front = front_app()
                 .is_some_and(|a| a.processIdentifier() == pid);
             if front
                 && ax_get(&ax, "AXFocusedWindow").is_some_and(|a| *a == *win || *a == *sheet)
@@ -544,8 +548,7 @@ pub fn login_click(window: &Window, _xy: [f64; 2], idle: u64, activate: bool) ->
     }
     let focused = ax_get(&ax, "AXFocusedWindow");
     ensure!(
-        workspace()
-            .frontmostApplication()
+        front_app()
             .is_some_and(|a| a.processIdentifier() == pid)
             && focused.is_some_and(|active| *active == *win || *active == *sheet),
         "focus the KakaoTalk login confirmation first"
@@ -604,52 +607,71 @@ pub fn conversation_bounds(window: &Window) -> Option<(u32, u32, bool)> {
     ))
 }
 
-pub struct HistoryScroll {
+/// The message rows of one room window, read from its Accessibility tree from the newest upward.
+pub struct RoomRows {
+    window: CFRetained<CFType>,
     viewport: CFRetained<CFType>,
     list: CFRetained<CFType>,
-    bar: CFRetained<CFType>,
+    /// Missing while the whole conversation fits the window.
+    bar: Option<CFRetained<CFType>>,
+    names: CFRetained<CFArray>,
+    /// The loaded rows, oldest first, and how many of them are not read yet.
+    rows: Vec<CFRetained<CFType>>,
+    unread: usize,
+    /// KakaoTalk loads nothing above the first loaded row.
+    at_start: bool,
     restore_needed: bool,
 }
 
-impl HistoryScroll {
+/// A row and its distances in points from the end of the conversation.
+pub struct PlacedRow {
+    pub row: Row,
+    pub index: usize,
+    pub top: f64,
+    pub bottom: f64,
+}
+
+impl RoomRows {
     pub fn new(window: &Window) -> Option<Self> {
         let app = app_ax(window).ok()?;
-        let win = room_window(&app, window)?;
-        let (viewport, list) = table(&win)?;
-        let bar = ax_get(&viewport, "AXVerticalScrollBar")?;
-        let scroll = Self {
+        let window = room_window(&app, window)?;
+        let (viewport, list) = table(&window)?;
+        let bar = ax_get(&viewport, "AXVerticalScrollBar");
+        let names = [
+            "AXRole",
+            "AXTitle",
+            "AXDescription",
+            "AXValue",
+            "AXPosition",
+            "AXSize",
+        ]
+        .map(CFString::from_static_str);
+        let names = CFArray::from_retained_objects(&names);
+        Some(Self {
+            window,
             viewport,
             list,
             bar,
+            names: names.as_opaque().retain(),
+            rows: vec![],
+            unread: 0,
+            at_start: false,
             restore_needed: false,
-        };
-        scroll.position()?;
-        Some(scroll)
+        })
     }
 
-    fn position(&self) -> Option<f64> {
-        ax_get(&self.bar, "AXValue")?
-            .downcast::<CFNumber>()
-            .ok()?
-            .as_f64()
-            .filter(|v| (0.0..=1.0).contains(v))
-    }
-
-    /// Points of conversation hidden above the view, and below it.
-    pub fn hidden(&self) -> Option<(f64, f64)> {
-        let span = ax_rect(&self.list)?.size.height - ax_rect(&self.viewport)?.size.height;
-        let position = self.position()?;
-        (span > 0.0).then_some((position * span, (1.0 - position) * span))
+    pub fn view_height(&self) -> Option<f64> {
+        Some(ax_rect(&self.viewport)?.size.height)
     }
 
     fn set(&self, position: f64) -> Result<()> {
         navigation_guard(0)?;
+        let Some(bar) = &self.bar else { return Ok(()) };
         let value = CFNumber::new_f64(position);
         // The scrollbar belongs to the verified room's AXScrollArea, not to the focused app.
         ensure!(
-            unsafe {
-                AXUIElementSetAttributeValue(&self.bar, &CFString::from_str("AXValue"), &value)
-            } == 0,
+            unsafe { AXUIElementSetAttributeValue(bar, &CFString::from_str("AXValue"), &value) }
+                == 0,
             "could not move the conversation scrollbar"
         );
         Ok(())
@@ -658,7 +680,12 @@ impl HistoryScroll {
     /// A room with unread messages opens at the first unread one, and each time the end is
     /// reached KakaoTalk adds the next 50 rows below it. The bottom counts once it stays.
     fn bottom(&self) -> Result<()> {
-        let at_end = || self.position().is_some_and(|p| p >= 1.0 - 1e-6);
+        let Some(bar) = &self.bar else { return Ok(()) };
+        let at_end = || {
+            ax_get(bar, "AXValue")
+                .and_then(|v| v.downcast::<CFNumber>().ok()?.as_f64())
+                .is_some_and(|p| p >= 1.0 - 1e-6)
+        };
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
             self.set(1.0)?;
@@ -672,51 +699,120 @@ impl HistoryScroll {
         anyhow::bail!("conversation scrollbar did not reach the bottom")
     }
 
-    pub fn begin(&mut self) -> Result<()> {
-        // Establish that the exact scrollbar supports restoration before moving it.
-        navigation_guard(0)?;
-        let mut settable = 0;
-        // AX's Darwin Boolean out parameter is one byte.
-        ensure!(
-            unsafe {
-                AXUIElementIsAttributeSettable(
-                    &self.bar,
-                    &CFString::from_str("AXValue"),
-                    &mut settable,
-                )
-            } == 0
-                && settable != 0,
-            "conversation scrollbar is not writable"
-        );
-        self.bottom()
+    /// Go to the end of the conversation and take its loaded rows. False when the room cannot
+    /// be scrolled: the rows are then the ones KakaoTalk has loaded now.
+    pub fn begin(&mut self) -> bool {
+        let ended = self.bottom().is_ok();
+        self.rows = rows(&self.list);
+        self.unread = self.rows.len();
+        ended
     }
 
-    /// Scroll toward older messages by about `step` points; false at the top of the room.
-    pub fn page_up(&mut self, step: f64) -> Result<bool> {
-        let (above, below) = self
-            .hidden()
-            .context("conversation scrollbar disappeared")?;
-        if above < 1.0 {
-            return Ok(false);
+    /// The next older loaded row; nothing at the end of the loaded ones. KakaoTalk puts a date
+    /// above the first loaded row whether or not a day starts there, so that one counts only
+    /// when nothing older exists.
+    pub fn next(&mut self) -> Option<PlacedRow> {
+        let index = self.unread.checked_sub(1)?;
+        let row = &self.rows[index];
+        let read = self.item(row)?;
+        if index == 0 && matches!(read, Row::Divider) && !self.at_start {
+            return None;
         }
+        self.unread = index;
+        let end = ax_rect(self.rows.last()?).map_or(0.0, lower);
+        let (top, bottom) = ax_rect(row).map_or((0.0, 0.0), |r| (end - r.origin.y, end - lower(r)));
+        Some(PlacedRow {
+            row: read,
+            index,
+            top,
+            bottom,
+        })
+    }
+
+    /// KakaoTalk fills the controls of a row it just built one after the other. A row is read
+    /// until two reads agree and the name it leaves room for is there; else the message would
+    /// go to the person above.
+    fn item(&self, row: &CFType) -> Option<Row> {
+        let mut last = None;
+        for attempt in 0..12 {
+            let parts = self.parts(row);
+            let parts_or_none = parts.as_deref().unwrap_or_default();
+            let mut item = row_item(parts_or_none, ax_rect(&self.viewport)?);
+            if let Row::Message { from: from @ Sender::Above, .. } = &mut item
+                && ax_rect(row).is_some_and(|r| room_for_name(parts_or_none, r))
+            {
+                *from = Sender::Unknown;
+            }
+            let named = !matches!(&item, Row::Message { from: Sender::Unknown, .. });
+            if parts.is_some() && named && last.as_ref() == Some(&item) {
+                return last;
+            }
+            last = Some(item);
+            if attempt > 0 {
+                sleep(Duration::from_millis(25));
+            }
+        }
+        last
+    }
+
+    pub fn at_start(&self) -> bool {
+        self.at_start
+    }
+
+    /// Scroll to the top once so KakaoTalk loads older rows. False when the last read row is
+    /// not found among them again.
+    pub fn load_older(&mut self) -> Result<bool> {
+        let count = self.rows.len();
         self.restore_needed = true;
-        // Whole points keep the text rows of two captures on the same pixel grid.
-        self.set((above - step).max(0.0).round() / (above + below))?;
-        sleep(Duration::from_millis(280));
-        // Older rows may load above and change the ratio; the distance to the end still grows.
-        ensure!(
-            self.hidden().is_some_and(|(_, now)| now > below + 1.0),
-            "conversation did not scroll up"
-        );
+        self.set(0.0)?;
+        let started = std::time::Instant::now();
+        let mut loaded = rows(&self.list);
+        while loaded.len() == count && started.elapsed() < Duration::from_millis(1500) {
+            sleep(Duration::from_millis(50));
+            loaded = rows(&self.list);
+        }
+        if loaded.len() == count {
+            self.at_start = true;
+            return Ok(true);
+        }
+        sleep(Duration::from_millis(150));
+        loaded = rows(&self.list);
+        let last_read = self.rows.get(self.unread);
+        let Some(at) = last_read.and_then(|row| loaded.iter().position(|r| **r == **row)) else {
+            return Ok(false);
+        };
+        self.rows = loaded;
+        self.unread = at;
         Ok(true)
     }
 
-    /// Return part of the last step, so the view shares more rows with the newer one.
-    pub fn page_back(&mut self, step: f64) -> Result<()> {
-        let (above, below) = self
-            .hidden()
-            .context("conversation scrollbar disappeared")?;
-        self.set((above + step.min(below)).round() / (above + below))?;
+    /// Where a row of the last `begin` or `load_older` is in the window, in points.
+    pub fn place(&self, index: usize) -> Option<CGRect> {
+        let window = ax_rect(&self.window)?;
+        let mut row = ax_rect(self.rows.get(index)?)?;
+        row.origin.x -= window.origin.x;
+        row.origin.y -= window.origin.y;
+        Some(row)
+    }
+
+    /// Bring a row into view, away from the notice that can cover the top of the conversation.
+    pub fn show(&mut self, index: usize) -> Result<()> {
+        const NOTICE: f64 = 60.0;
+        let rects = || {
+            let row = ax_rect(self.rows.get(index)?)?;
+            Some((row, ax_rect(&self.viewport)?, ax_rect(&self.list)?))
+        };
+        let (row, view, list) = rects().context("conversation row disappeared")?;
+        if row.origin.y >= view.origin.y + NOTICE && lower(row) <= lower(view) {
+            return Ok(());
+        }
+        let span = list.size.height - view.size.height;
+        if span <= 0.0 {
+            return Ok(());
+        }
+        self.restore_needed = true;
+        let above = row.origin.y - list.origin.y - (view.size.height - row.size.height) / 2.0;
+        self.set((above.clamp(0.0, span)).round() / span)?;
         sleep(Duration::from_millis(280));
         Ok(())
     }
@@ -729,58 +825,241 @@ impl HistoryScroll {
         Ok(())
     }
 
-    pub fn media(&self) -> Vec<(&'static str, CGRect)> {
-        fn collect(
-            e: &CFType,
-            bounds: CGRect,
-            depth: usize,
-            out: &mut Vec<(&'static str, CGRect)>,
-        ) {
-            if let Some(r) = ax_rect(e)
-                && r.origin.y < bounds.origin.y + bounds.size.height
-                && r.origin.y + r.size.height > bounds.origin.y
-                && (role(e, "AXImage") || role(e, "AXButton"))
-                && let Some(kind) = ["AXDescription", "AXTitle", "AXHelp"]
-                    .into_iter()
-                    .filter_map(|key| ax_string(e, key))
-                    .find_map(|s| crate::ocr::media_label(&s))
-            {
-                out.push((kind, r));
-                return;
-            }
-            if depth > 0 {
-                for child in children(e, "AXChildren") {
-                    collect(&child, bounds, depth - 1, out);
+    /// The controls of a row, with one request for each: KakaoTalk builds a row that was not
+    /// drawn yet when it is asked, and single requests kept it busy for seconds.
+    /// Nothing when a control vanished meanwhile.
+    fn parts(&self, row: &CFType) -> Option<Vec<Part>> {
+        row_controls(row)
+            .iter()
+            .map(|control| {
+                let mut out = std::ptr::null_mut();
+                let status = unsafe {
+                    AXUIElementCopyMultipleAttributeValues(control, &self.names, 0, &mut out)
+                };
+                let values = unsafe { CFRetained::from_raw(NonNull::new(out)?) };
+                if status != 0 {
+                    return None;
                 }
-            }
-        }
-        let mut out = Vec::new();
-        if let Some(viewport) = ax_rect(&self.viewport) {
-            let visible = children(&self.list, "AXVisibleRows");
-            let visible = if visible.is_empty() {
-                rows(&self.list)
-            } else {
-                visible
-            };
-            for row in visible {
-                if ax_rect(&row).is_some_and(|r| {
-                    r.origin.y < viewport.origin.y + viewport.size.height
-                        && r.origin.y + r.size.height > viewport.origin.y
-                }) {
-                    collect(&row, viewport, 4, &mut out);
-                }
-            }
-        }
-        out
+                let value = |i: isize| unsafe {
+                    (i < values.count())
+                        .then(|| values.value_at_index(i).cast::<CFType>().as_ref())
+                        .flatten()
+                };
+                let text = |i| {
+                    let text = value(i)?.downcast_ref::<CFString>()?.to_string();
+                    (!text.is_empty()).then_some(text)
+                };
+                Some(Part {
+                    role: text(0)?,
+                    label: text(1).or_else(|| text(2)),
+                    text: text(3),
+                    rect: CGRect {
+                        origin: ax_value(value(4)?, 1)?,
+                        size: ax_value(value(5)?, 2)?,
+                    },
+                })
+            })
+            .collect()
     }
 }
 
-impl Drop for HistoryScroll {
+impl Drop for RoomRows {
     fn drop(&mut self) {
         if self.restore_needed {
             let _ = self.bottom();
         }
     }
+}
+
+/// One control of a row.
+#[derive(Clone)]
+struct Part {
+    role: String,
+    label: Option<String>,
+    text: Option<String>,
+    rect: CGRect,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Row {
+    Message {
+        from: Sender,
+        time: Option<String>,
+        /// More than one for a picture with text below it.
+        texts: Vec<String>,
+    },
+    /// Looks like a date divider; KakaoTalk does not tell the date.
+    Divider,
+    /// The read marker, a join or leave notice, the space at the end.
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sender {
+    Me,
+    Name(String),
+    /// A further row of the person above, without a name of its own.
+    Above,
+    /// A profile picture without a name: somebody else than above.
+    Unknown,
+}
+
+fn lower(r: CGRect) -> f64 {
+    r.origin.y + r.size.height
+}
+
+/// Text on one line, as the rows are printed.
+fn one_line(text: &str) -> String {
+    let mut lines = text.split(['\n', '\r', '\u{2028}', '\u{2029}']);
+    let mut out = lines.next().unwrap_or_default().to_string();
+    for line in lines.map(str::trim_start).filter(|line| !line.is_empty()) {
+        out.truncate(out.trim_end().len());
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// A name takes about 30 points above the message; without one the message starts at 5 to 10.
+fn room_for_name(parts: &[Part], row: CGRect) -> bool {
+    parts
+        .iter()
+        .filter(|p| p.role == "AXTextArea" || p.role == "AXImage" && p.label.is_none())
+        .map(|p| p.rect.origin.y - row.origin.y)
+        .min_by(f64::total_cmp)
+        .is_some_and(|gap| gap > 26.0)
+}
+
+/// What one row says, from its controls (KakaoTalk 26.9).
+///
+/// A bubble is an image without a label and with its text in it. Photos and emoticons are such
+/// images without text; only a photo has a share button. A shared file has no image at all.
+fn row_item(parts: &[Part], view: CGRect) -> Row {
+    let left = |r: CGRect| r.origin.x - view.origin.x;
+    let of = |role: &'static str| parts.iter().filter(move |p| p.role == role);
+    let labeled = |p: &Part, names: [&str; 2]| p.label.as_deref().is_some_and(|l| names.contains(&l));
+    if let [only] = parts
+        && only.role == "AXButton"
+        && only.label.is_none()
+        && (100.0..=240.0).contains(&only.rect.size.width)
+        && (20.0..=40.0).contains(&only.rect.size.height)
+        && (center(only.rect).x - center(view).x).abs() < 6.0
+    {
+        return Row::Divider;
+    }
+
+    let media = |p: &Part| match p.label.as_deref()?.trim().to_ascii_lowercase().as_str() {
+        "이모티콘" | "이모티콘 보기" | "emoticon" | "sticker" => Some("[이모티콘]"),
+        "사진" | "사진 보기" | "photo" | "view photo" => Some("[사진]"),
+        _ => None,
+    };
+    let mut images: Vec<_> = of("AXImage")
+        .filter(|p| p.label.is_none() && p.rect.size.width >= 28.0 && p.rect.size.height >= 24.0)
+        .map(|p| p.rect)
+        .collect();
+    images.sort_by(|a, b| a.origin.y.total_cmp(&b.origin.y));
+    let within = |p: &Part, r: CGRect| in_rect(center(p.rect), r);
+    // The name is the first text of a row with a profile picture, above everything else.
+    let profile = of("AXButton")
+        .any(|p| left(p.rect) < 20.0 && (30.0..=48.0).contains(&p.rect.size.width));
+    let mut words: Vec<&Part> = of("AXStaticText")
+        .filter(|p| !images.iter().any(|image| within(p, *image)))
+        .collect();
+    words.sort_by(|a, b| a.rect.origin.y.total_cmp(&b.rect.origin.y));
+    let name = words
+        .first()
+        .filter(|p| profile && (48.0..=64.0).contains(&left(p.rect)))
+        .and_then(|p| p.text.clone());
+    if name.is_some() {
+        words.remove(0);
+    }
+    // "99\n오전 7:48": unread count and time, or one of the two.
+    let count = |line: &str| line.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '+'));
+    let stamp = words.iter().position(|p| {
+        p.text.as_deref().is_some_and(|text| {
+            text.lines()
+                .all(|line| count(line.trim()) || crate::ocr::is_time(line))
+        })
+    });
+    let stamp = stamp.map(|i| words.remove(i));
+
+    let shared = of("AXButton").find(|p| labeled(p, ["공유", "Share"]));
+    let text_in = |image: CGRect| of("AXTextArea").find(|p| within(p, image));
+    let mut texts = Vec::new();
+    let mut content = Vec::new();
+    for image in &images {
+        let text = if let Some(area) = text_in(*image) {
+            let text = one_line(area.text.as_deref().unwrap_or_default());
+            // Above the answer the bubble shows the message it answers, as a picture only.
+            if area.rect.origin.y - image.origin.y > 30.0 {
+                format!("[답장] {text}")
+            } else {
+                text
+            }
+        } else {
+            let mut card: Vec<_> = of("AXStaticText").filter(|p| within(p, *image)).collect();
+            card.sort_by(|a, b| a.rect.origin.y.total_cmp(&b.rect.origin.y));
+            let card: Vec<_> = card.iter().filter_map(|p| p.text.as_deref()).map(one_line).collect();
+            let inner = images.iter().any(|r| {
+                r != image && r.size.width >= image.size.width && in_rect(center(*image), *r)
+            });
+            if !card.is_empty() {
+                card.join(" ")
+            } else if inner || image.size.width < 40.0 || image.size.height < 40.0 {
+                continue;
+            } else {
+                // The button is beside the photo; beside a lower link preview it is not its own.
+                let photo = shared.is_some_and(|p| {
+                    (image.origin.y..lower(*image)).contains(&center(p.rect).y)
+                        || !images.iter().any(|r| text_in(*r).is_some())
+                });
+                if photo { "[사진]" } else { "[이모티콘]" }.to_string()
+            }
+        };
+        if !text.trim().is_empty() {
+            texts.push(text);
+            content.push(*image);
+        }
+    }
+    for (kind, picture) in of("AXImage").filter_map(|p| Some((media(p)?, p.rect))) {
+        texts.push(kind.to_string());
+        content.push(picture);
+    }
+    if texts.is_empty()
+        && of("AXButton").any(|p| labeled(p, ["저장", "Save"]))
+        && let Some(file) = words.first()
+    {
+        texts.push(format!("[파일] {}", one_line(file.text.as_deref().unwrap_or_default())));
+        content.extend(words.iter().map(|p| p.rect));
+    }
+    if texts.is_empty() {
+        if name.is_none() && stamp.is_none() {
+            return Row::Other;
+        }
+        // Somebody sent something this version does not know: show that it is there.
+        let words: Vec<_> = words.iter().filter_map(|p| p.text.as_deref()).map(one_line).collect();
+        texts.push(if words.is_empty() { "[알 수 없는 메시지]".into() } else { words.join(" ") });
+        content.extend(parts.iter().map(|p| p.rect).filter(|r| left(*r) >= 48.0 && stamp.is_none_or(|p| p.rect != *r)));
+    }
+    let start = content.iter().map(|r| r.origin.x).fold(f64::MAX, f64::min);
+    let end = content.iter().map(|r| r.origin.x + r.size.width).fold(0.0, f64::max);
+    // Mine end at the right edge. The time is left of the bubble, or below it with a link preview.
+    let mine = !content.is_empty()
+        && start - view.origin.x > 64.0
+        && (view.origin.x + view.size.width - end < 16.0
+            || stamp.is_some_and(|p| center(p.rect).x < start));
+    let from = match name {
+        Some(name) => Sender::Name(one_line(&name)),
+        None if profile => Sender::Unknown,
+        None if mine => Sender::Me,
+        None => Sender::Above,
+    };
+    let time = stamp
+        .and_then(|p| p.text.as_deref()?.lines().find(|line| crate::ocr::is_time(line)))
+        .map(|time| time.trim().to_string());
+    Row::Message { from, time, texts }
 }
 
 fn row_controls(row: &CFType) -> Vec<CFRetained<CFType>> {
@@ -1325,4 +1604,168 @@ pub fn composer_point(w: &Window) -> Option<CGPoint> {
     walk(&win, 0, &mut found);
     let rect = found.into_iter().max_by(|a, b| a.origin.y.total_cmp(&b.origin.y))?;
     Some(center(rect))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_core_foundation::CGSize;
+
+    const VIEW: CGRect = CGRect::new(CGPoint::new(0., 0.), CGSize::new(380., 432.));
+
+    fn part(role: &str, content: &str, r: [f64; 4]) -> Part {
+        let content = (!content.is_empty()).then(|| content.to_string());
+        let shown = matches!(role, "AXTextArea" | "AXStaticText");
+        Part {
+            role: role.into(),
+            label: content.clone().filter(|_| !shown),
+            text: content.filter(|_| shown),
+            rect: CGRect::new(CGPoint::new(r[0], r[1]), CGSize::new(r[2], r[3])),
+        }
+    }
+    fn message(from: Sender, time: Option<&str>, texts: &[&str]) -> Row {
+        Row::Message {
+            from,
+            time: time.map(str::to_string),
+            texts: texts.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+    fn item(parts: &[Part]) -> Row {
+        row_item(parts, VIEW)
+    }
+
+    // Rows as KakaoTalk 26.9 exposed them on 2026-12-24, in a room 380 points wide.
+    #[test]
+    fn a_row_names_its_sender_or_continues_the_one_above() {
+        let named = [
+            part("AXButton", "", [95., 34., 24., 24.]),
+            part("AXButton", "", [121., 34., 24., 24.]),
+            part("AXButton", "프로필", [10., 10., 36., 36.]),
+            part("AXStaticText", "99\n오전 9:26", [165., 36., 49., 30.]),
+            part("AXImage", "badge openchat profile", [32., 30., 17., 17.]),
+            part("AXStaticText", "민수 12:30", [55., 9., 167., 18.]),
+            part("AXImage", "", [52., 34., 109., 31.]),
+            part("AXTextArea", "첫 줄 \n\n둘째  줄", [60., 42., 96., 16.]),
+        ];
+        assert_eq!(
+            item(&named),
+            message(Sender::Name("민수 12:30".into()), Some("오전 9:26"), &["첫 줄 둘째  줄"])
+        );
+        let next = [
+            part("AXStaticText", "99", [215., 21., 17., 16.]),
+            part("AXImage", "", [52., 5., 159., 31.]),
+            part("AXTextArea", "99", [60., 13., 146., 16.]),
+        ];
+        assert_eq!(item(&next), message(Sender::Above, None, &["99"]));
+        let row = CGRect::new(CGPoint::new(0., 0.), CGSize::new(380., 65.));
+        assert!(!room_for_name(&next, row));
+        // Rows still being built: they are not the message of the person above.
+        assert!(room_for_name(&named[6..], row));
+        assert_eq!(
+            item(&[&named[2..3], &named[6..]].concat()),
+            message(Sender::Unknown, None, &["첫 줄 둘째  줄"])
+        );
+    }
+
+    #[test]
+    fn my_rows_are_at_the_right_with_the_time_before_them() {
+        let link = [
+            part("AXStaticText", "오후 6:19", [86., 125., 47., 16.]),
+            part("AXButton", "공유", [86., 85., 32., 32.]),
+            part("AXImage", "", [84., 10., 286., 47.]),
+            part("AXTextArea", "https://example.com/#q1", [89., 18., 273., 32.]),
+        ];
+        assert_eq!(
+            item(&link),
+            message(Sender::Me, Some("오후 6:19"), &["https://example.com/#q1"])
+        );
+        let bare = [
+            part("AXImage", "", [229., 10., 141., 31.]),
+            part("AXTextArea", "네", [234., 18., 128., 16.]),
+        ];
+        assert_eq!(item(&bare), message(Sender::Me, None, &["네"]));
+    }
+
+    #[test]
+    fn pictures_are_told_from_bubbles_by_their_controls() {
+        let photo = [
+            part("AXButton", "프로필", [10., 269., 36., 36.]),
+            part("AXStaticText", "99", [269., 402., 17., 16.]),
+            part("AXButton", "공유", [284., 341., 32., 32.]),
+            part("AXStaticText", "민수", [55., 268., 123., 18.]),
+            part("AXImage", "", [54., 297., 212., 121.]),
+        ];
+        assert_eq!(item(&photo), message(Sender::Name("민수".into()), None, &["[사진]"]));
+        let mut emoticon_and_text = vec![
+            part("AXImage", "", [52., 280., 244., 45.]),
+            part("AXImage", "", [54., 154., 122., 122.]),
+            part("AXTextArea", "좋아요", [60., 288., 231., 30.]),
+        ];
+        let both = message(Sender::Above, None, &["[이모티콘]", "좋아요"]);
+        assert_eq!(item(&emoticon_and_text), both);
+        // The share button of a link preview below the text.
+        emoticon_and_text.push(part("AXButton", "공유", [304., 400., 32., 32.]));
+        assert_eq!(item(&emoticon_and_text), both);
+    }
+
+    #[test]
+    fn replies_files_and_cards() {
+        let reply = [
+            part("AXButton", "", [54., 84., 56., 24.]),
+            part("AXStaticText", "99\n오전 8:50", [199., 84., 49., 30.]),
+            part("AXImage", "", [52., 34., 143., 79.]),
+            part("AXTextArea", "헐", [60., 91., 130., 14.]),
+        ];
+        assert_eq!(item(&reply), message(Sender::Above, Some("오전 8:50"), &["[답장] 헐"]));
+        let file = [
+            part("AXStaticText", "오전 11:11", [84., 113., 49., 16.]),
+            part("AXButton", "공유", [86., 53., 32., 32.]),
+            part("AXStaticText", "통장사본 (1).pdf", [146., 22., 160., 34.]),
+            part("AXStaticText", "유효기간: ~2026. 12. 9.", [146., 62., 116., 17.]),
+            part("AXStaticText", "용량: 320.7KB", [146., 79., 72., 17.]),
+            part("AXStaticText", "· ", [172., 101., 9., 17.]),
+            part("AXButton", "저장", [146., 101., 27., 18.]),
+            part("AXButton", "다른 이름으로 저장", [180., 101., 96., 18.]),
+        ];
+        assert_eq!(
+            item(&file),
+            message(Sender::Me, Some("오전 11:11"), &["[파일] 통장사본 (1).pdf"])
+        );
+        let card = [
+            part("AXButton", "프로필", [10., 10., 36., 36.]),
+            part("AXStaticText", "봇", [55., 9., 20., 18.]),
+            part("AXStaticText", "99\n오전 9:00", [300., 150., 49., 30.]),
+            part("AXImage", "", [52., 34., 240., 150.]),
+            part("AXStaticText", "안내", [64., 44., 200., 18.]),
+            part("AXStaticText", "본문 줄", [64., 70., 200., 18.]),
+            part("AXButton", "버튼", [64., 140., 200., 30.]),
+        ];
+        assert_eq!(
+            item(&card),
+            message(Sender::Name("봇".into()), Some("오전 9:00"), &["안내 본문 줄"])
+        );
+    }
+
+    #[test]
+    fn a_message_of_an_unknown_kind_is_not_dropped() {
+        let mut unknown = vec![
+            part("AXButton", "프로필", [10., 10., 36., 36.]),
+            part("AXStaticText", "민수", [55., 9., 80., 18.]),
+            part("AXStaticText", "99\n오전 9:26", [165., 36., 49., 30.]),
+        ];
+        let from = || Sender::Name("민수".into());
+        assert_eq!(item(&unknown), message(from(), Some("오전 9:26"), &["[알 수 없는 메시지]"]));
+        unknown.push(part("AXStaticText", "보이스톡 0:31", [60., 42., 90., 16.]));
+        assert_eq!(item(&unknown), message(from(), Some("오전 9:26"), &["보이스톡 0:31"]));
+    }
+
+    #[test]
+    fn dividers_and_rows_without_a_message() {
+        assert_eq!(item(&[part("AXButton", "", [103., 9., 174., 28.])]), Row::Divider);
+        // "여기까지 읽었습니다", a join notice and the space at the end.
+        assert_eq!(item(&[part("AXButton", "", [-1., 9., 382., 27.])]), Row::Other);
+        let joined = part("AXTextArea", "춘식이님이 들어왔습니다.", [107., 15., 166., 15.]);
+        assert_eq!(item(&[joined]), Row::Other);
+        assert_eq!(item(&[]), Row::Other);
+    }
 }

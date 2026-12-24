@@ -442,18 +442,7 @@ fn windows_excel_bodies(mut lines: Vec<Line>, width: u32, height: u32) -> Vec<Bu
     flush(&mut result, &mut group, sender, None);
     result
 }
-fn mac_bodies(lines: Vec<Line>, width: u32, height: u32) -> Vec<Bubble> {
-    mac_bodies_impl(lines, width, height, false, None)
-}
-/// `after` is the height of the last-read line: a message below it starts a new row even
-/// when KakaoTalk no longer shows a time under the last-read one.
-fn mac_bodies_impl(
-    mut lines: Vec<Line>,
-    width: u32,
-    height: u32,
-    media: bool,
-    after: Option<f32>,
-) -> Vec<Bubble> {
+fn mac_bodies(mut lines: Vec<Line>, width: u32, height: u32) -> Vec<Bubble> {
     clean_lines(&mut lines);
     // KakaoTalk shows a timestamp beside or below the last line of a message block.
     // Sort by baseline so a small timestamp on the same row follows the bubble text.
@@ -469,19 +458,12 @@ fn mac_bodies_impl(
     // KakaoTalk draws the sender's name in a smaller label left of the bubble.
     // Apple Vision returns it as its own line; without this split it becomes the
     // first words of the message ("Alice fresh C" instead of Alice / "fresh C").
-    let sender_label = |label: &Line, bubble: &Line| {
-        // The label starts 8 points left of the text. The box of either can be a few pixels
-        // off, so a joined read takes that distance and allows more for the height.
-        let (gap, taller) = if media {
-            (5.0 / width as f32, 1.3)
-        } else {
-            (0.004, 1.06)
-        };
+    fn sender_label(label: &Line, bubble: &Line) -> bool {
         label.text.chars().count() <= 24
-            && label.rect[0] + gap <= bubble.rect[0]
-            && label.rect[3] <= bubble.rect[3] * taller
+            && label.rect[0] + 0.004 <= bubble.rect[0]
+            && label.rect[3] <= bubble.rect[3] * 1.06
             && (label.rect[1] - bubble.rect[1]).abs() <= bubble.rect[3] * 3.0
-    };
+    }
     let flush = |rows: &mut Vec<Bubble>, current: &mut Vec<Line>, time: Option<String>| {
         if current.is_empty() {
             return;
@@ -573,14 +555,6 @@ fn mac_bodies_impl(
         };
         if text.is_empty() {
             continue;
-        }
-        let placeholder = |s: &str| matches!(s, "[이모티콘]" | "[사진]");
-        if media && (placeholder(text) || current.first().is_some_and(|l| placeholder(&l.text))) {
-            flush(&mut rows, &mut current, None);
-        }
-        if after.is_some_and(|y| cy(l.rect) > y && current.first().is_some_and(|c| cy(c.rect) <= y))
-        {
-            flush(&mut rows, &mut current, None);
         }
         current.push(Line {
             text: text.into(),
@@ -740,35 +714,27 @@ pub fn provider_order(settings: &Settings) -> Vec<&'static str> {
     backends(settings).iter().map(Backend::name).collect()
 }
 
-pub struct ConversationCrop {
-    pub pixels: RgbImage,
-    #[cfg(target_os = "macos")]
-    pub top: u32,
-    verified_empty: bool,
-    has_viewport: bool,
-    excel: bool,
-    windows_plain: bool,
-}
-
-pub fn conversation_crop(
-    frame: &RgbImage,
+pub fn read(
+    frame: RgbImage,
     window: &Window,
+    settings: &Settings,
     p: &Profile,
-) -> Result<ConversationCrop> {
+    timings: &mut BTreeMap<&'static str, u128>,
+) -> Result<(Vec<Message>, &'static str, Option<&'static str>)> {
     ensure!(
         frame.width() >= 100 && frame.height() >= 150,
         "conversation capture was too small"
     );
     let mac = p.platform == "macos";
-    let excel = p.platform == "windows" && windows_excel_theme(frame);
-    let windows_plain = p.platform == "windows" && windows_plain_theme(frame);
+    let excel = p.platform == "windows" && windows_excel_theme(&frame);
+    let windows_plain = p.platform == "windows" && windows_plain_theme(&frame);
     let top = if mac {
         // The title and unread badge are above the conversation, in a fixed-height header.
         (78.0 * f64::from(frame.height()) / f64::from(window.rect[3].max(1))).round() as u32
     } else if excel {
-        windows_excel_top(frame)
+        windows_excel_top(&frame)
     } else if windows_plain {
-        windows_notice_bottom(frame)
+        windows_notice_bottom(&frame)
             .unwrap_or_else(|| (frame.height() as f32 * 0.09).round() as u32)
     } else {
         (frame.height() as f32 * 0.065).round() as u32
@@ -798,35 +764,8 @@ pub fn conversation_crop(
         top < bottom && bottom <= frame.height(),
         "conversation crop was too small"
     );
-    let pixels = image::imageops::crop_imm(frame, 0, top, frame.width(), bottom - top).to_image();
-    Ok(ConversationCrop {
-        pixels,
-        #[cfg(target_os = "macos")]
-        top,
-        verified_empty,
-        has_viewport: viewport.is_some(),
-        excel,
-        windows_plain,
-    })
-}
-
-pub fn read(
-    frame: RgbImage,
-    window: &Window,
-    settings: &Settings,
-    p: &Profile,
-    timings: &mut BTreeMap<&'static str, u128>,
-) -> Result<(Vec<Message>, &'static str, Option<&'static str>)> {
-    let ConversationCrop {
-        pixels,
-        verified_empty,
-        has_viewport,
-        excel,
-        windows_plain,
-        ..
-    } = conversation_crop(&frame, window, p)?;
-    let mac = p.platform == "macos";
-    if has_viewport && flat_history(&pixels) {
+    let pixels = image::imageops::crop_imm(&frame, 0, top, frame.width(), bottom - top).to_image();
+    if viewport.is_some() && flat_history(&pixels) {
         return Ok((Vec::new(), "none", Some("no_visible_messages")));
     }
     let parse = |lines| {
@@ -929,170 +868,12 @@ pub fn read(
     Ok((messages, backend, note))
 }
 
+/// A strip of the captured window, given in window points.
 #[cfg(target_os = "macos")]
-pub fn media_label(label: &str) -> Option<&'static str> {
-    match label.trim().to_ascii_lowercase().as_str() {
-        "이모티콘" | "이모티콘 보기" | "emoticon" | "sticker" => Some("[이모티콘]"),
-        "사진" | "사진 보기" | "photo" | "view photo" => Some("[사진]"),
-        _ => None,
-    }
-}
-
-/// Text around the bubbles that changes between two reads of the same messages: the unread
-/// count, the reply and reaction chips below a bubble, and lettering inside a profile picture.
-#[cfg(target_os = "macos")]
-fn beside_bubbles(l: &Line, pixels: &RgbImage, scale: f64) -> bool {
-    static CHIP: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^(?:\S{1,2}\s*)?댓글(?:\s*\S{1,3})?$").unwrap());
-    let (width, height) = (f64::from(pixels.width()), f64::from(pixels.height()));
-    let points = |x: f32| f64::from(x) * width / scale;
-    let (left, end) = (points(l.rect[0]), points(right(l.rect)));
-    // The profile picture ends 46 points from the edge; bubbles start at 55.
-    if end <= 52.0 {
-        return true;
-    }
-    let text = l.text.trim();
-    let mark =
-        text.chars().count() <= 3 && text.chars().all(|c| c.is_ascii() || !c.is_alphanumeric());
-    // Text of a received bubble starts at 64 points and that of a sent one ends 24 before the edge.
-    if !(CHIP.is_match(text) || mark && left > 72.0 && end < width / scale - 32.0) {
-        return false;
-    }
-    let x = |i: f64| {
-        (f64::from(l.rect[0]) * width + f64::from(l.rect[2]) * width * i / 8.0).min(width - 1.0)
-    };
-    let edges = [
-        f64::from(l.rect[1]) * height - 1.0,
-        f64::from(l.rect[1] + l.rect[3]) * height + 1.0,
-    ];
-    let inside = edges
-        .iter()
-        .flat_map(|y| (0..=8).map(move |i| (f64::from(i), y.clamp(0.0, height - 1.0))))
-        .filter(|&(i, y)| {
-            let [r, g, b] = pixels.get_pixel(x(i) as u32, y as u32).0;
-            r.min(g).min(b) >= 242 || r >= 225 && g >= 181 && b < 128
-        })
-        .count();
-    inside < 9
-}
-
-/// The lines of one captured view, in units of its height, with media placeholders.
-/// `Err` holds the reason when the view has nothing to read.
-#[cfg(target_os = "macos")]
-pub fn mac_history_lines(
-    crop: &ConversationCrop,
-    frame_height: u32,
-    window: &Window,
-    settings: &Settings,
-    scroll: Option<&native::HistoryScroll>,
-) -> std::result::Result<Vec<Line>, &'static str> {
-    let pixels = &crop.pixels;
-    if crop.has_viewport && flat_history(pixels) {
-        return Err("no_visible_messages");
-    }
-    // A history scan stays on-device even when an optional OCR provider is configured.
-    let mut lines = native_lines(pixels, settings.native_ocr_timeout_ms).ok_or(NATIVE_TIMEOUT)?;
-    let (width, height) = (f64::from(pixels.width()), f64::from(pixels.height()));
-    let scale = f64::from(frame_height) / f64::from(window.rect[3].max(1));
-    // A line that touches the top edge is cut; the next older view has it whole.
-    lines.retain(|l| f64::from(l.rect[1]) * height >= 1.5 && !beside_bubbles(l, pixels, scale));
-    for (kind, r) in scroll.into_iter().flat_map(native::HistoryScroll::media) {
-        let x = (r.origin.x - f64::from(window.rect[0])) * scale / width;
-        let y = ((r.origin.y - f64::from(window.rect[1])) * scale - f64::from(crop.top)) / height;
-        let w = r.size.width * scale / width;
-        let h = r.size.height * scale / height;
-        if y + h <= 0.0 || y >= 1.0 {
-            continue;
-        }
-        // Within that AX-identified image, OCR glyphs belong to the image, not to chat text.
-        lines.retain(|l| {
-            let cx = f64::from(l.rect[0] + l.rect[2] * 0.5);
-            let cy = f64::from(cy(l.rect));
-            !((x..x + w).contains(&cx) && (y..y + h).contains(&cy))
-        });
-        // Align to the image's baseline so its timestamp can follow the placeholder.
-        lines.push(Line {
-            text: kind.into(),
-            rect: [x as f32, (y + h - 0.02) as f32, w as f32, 0.02],
-            score: None,
-        });
-    }
-    if lines.is_empty() && crop.verified_empty {
-        return Err("no_visible_messages");
-    }
-    Ok(lines)
-}
-
-/// Text of a line that stays the same on every read, or nothing for a time or a date divider.
-#[cfg(target_os = "macos")]
-pub fn stable_text(line: &Line) -> Option<String> {
-    let text = line.text.trim();
-    if is_time(text) || DATE.is_match(text) || crate::mac_history::divider(text).is_some() {
-        return None;
-    }
-    let text = MAC_STAMP.replace_all(text, "");
-    let key: String = text
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect();
-    (!key.is_empty()).then_some(key)
-}
-
-/// The time shown in a line, alone or beside text.
-#[cfg(target_os = "macos")]
-pub fn line_time(line: &Line) -> Option<&str> {
-    let text = line.text.trim();
-    if is_time(text) {
-        return Some(text);
-    }
-    MAC_STAMP.find(text).map(|time| time.as_str())
-}
-
-/// The day of a date divider. Dividers are centered; a date sent in a left or right bubble
-/// is not one.
-#[cfg(target_os = "macos")]
-pub fn line_day(line: &Line) -> Option<crate::mac_history::Day> {
-    ((0.10..=0.60).contains(&line.rect[0])
-        && (0.30..=0.66).contains(&(line.rect[0] + line.rect[2] * 0.5)))
-    .then(|| crate::mac_history::divider(&line.text))
-    .flatten()
-}
-
-/// Rows with the height of their first line, and dividers as (rows above it, day).
-/// `y` may be negative or above 1: the lines of several views share one coordinate.
-#[cfg(target_os = "macos")]
-#[expect(clippy::type_complexity, reason = "one caller takes the pair apart")]
-pub fn mac_history_bodies(
-    mut lines: Vec<Line>,
-    width: u32,
-    height: u32,
-    after: Option<f32>,
-    settings: &Settings,
-) -> (Vec<(f32, Message)>, Vec<(usize, crate::mac_history::Day)>) {
-    let mut dates = Vec::new();
-    for line in &mut lines {
-        if let Some(day) = line_day(line) {
-            dates.push((line.rect[1], day));
-            if !DATE.is_match(line.text.trim()) && !DATE_TOKEN.is_match(&line.text) {
-                line.text = format!("{:04}-{:02}-{:02}", day.0, day.1, day.2);
-            }
-        }
-    }
-    dates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let rows = mac_bodies_impl(lines, width, height, true, after);
-    let dividers = dates
-        .into_iter()
-        .map(|(y, day)| (rows.iter().take_while(|row| row.rect[1] < y).count(), day))
-        .collect();
-    let heights: Vec<_> = rows.iter().map(|row| cy(row.rect)).collect();
-    (
-        heights
-            .into_iter()
-            .zip(to_messages(rows, settings))
-            .collect(),
-        dividers,
-    )
+pub fn strip(frame: &RgbImage, window: &Window, y: f64, height: f64) -> RgbImage {
+    let scale = f64::from(frame.height()) / f64::from(window.rect[3].max(1));
+    let (y, height) = ((y.max(0.0) * scale) as u32, (height * scale) as u32);
+    image::imageops::crop_imm(frame, 0, y, frame.width(), height).to_image()
 }
 
 fn flat_history(frame: &RgbImage) -> bool {
@@ -1300,53 +1081,6 @@ mod tests {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "안녕하세요");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn history_records_divider_and_keeps_media_placeholders_as_rows() {
-        let (rows, dates) = mac_history_bodies(
-            vec![
-                line("사진", 0.10, 0.27, 0.10, 0.02),
-                line("2026년 12월 18일 금요일", 0.30, 0.35, 0.26, 0.015),
-                line(media_label("사진 보기").unwrap(), 0.10, 0.41, 0.20, 0.02),
-                line("오전 10:45", 0.33, 0.415, 0.15, 0.015),
-                line(media_label("Sticker").unwrap(), 0.10, 0.49, 0.20, 0.02),
-                line("오전 10:46", 0.33, 0.495, 0.15, 0.015),
-            ],
-            1000,
-            1000,
-            None,
-            &Settings::default(),
-        );
-        assert_eq!(dates, [(1, (2026, 12, 18))]);
-        assert_eq!(
-            rows.iter().map(|(_, r)| r.text.as_str()).collect::<Vec<_>>(),
-            ["사진", "[사진]", "[이모티콘]"]
-        );
-        assert_eq!(rows[1].1.time.as_deref(), Some("오전 10:45"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn marks_beside_bubbles_are_left_out_and_the_same_text_in_a_bubble_stays() {
-        // Wallpaper with one white bubble from (55, 100) to (250, 140).
-        let pixels = RgbImage::from_fn(400, 400, |x, y| {
-            let bubble = (55..250).contains(&x) && (100..140).contains(&y);
-            image::Rgb(if bubble { [255; 3] } else { [80, 180, 130] })
-        });
-        let beside = |text: &str, x: f32, y: f32, w: f32| {
-            let line = line(text, x / 400.0, y / 400.0, w / 400.0, 14.0 / 400.0);
-            beside_bubbles(&line, &pixels, 1.0)
-        };
-        assert!(beside("99", 258.0, 105.0, 16.0)); // unread count
-        assert!(beside("나 댓글 2", 62.0, 150.0, 42.0)); // replies
-        assert!(beside("@2", 120.0, 150.0, 16.0)); // reactions
-        assert!(beside("크런치", 12.0, 100.0, 32.0)); // profile picture
-        assert!(!beside("댓글 2", 64.0, 110.0, 42.0));
-        assert!(!beside("99", 100.0, 110.0, 16.0));
-        assert!(!beside("ㅋㅋ", 258.0, 105.0, 16.0));
-        assert!(!beside("sender", 56.0, 80.0, 60.0));
     }
 
     #[test]

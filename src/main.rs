@@ -1047,6 +1047,8 @@ fn run() -> Result<()> {
                 let mut coverage = None::<(usize, &'static str, bool)>;
                 #[cfg(not(target_os = "macos"))]
                 let coverage = None::<(usize, &'static str, bool)>;
+                #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                let mut scope = scope.clone();
                 let sample = if let Some(d) = &adb {
                     let ret = d.read(&chat)?;
                     phase.insert("uiautomator", start.elapsed().as_millis());
@@ -1072,39 +1074,42 @@ fn run() -> Result<()> {
                     phase.insert("locate", start.elapsed().as_millis());
                     phase.extend(timing::take());
                     #[cfg(target_os = "macos")]
-                    {
-                        mac_history::read(
-                            &target,
-                            p,
-                            &settings,
-                            &dir,
-                            &scope,
-                            resolved.as_deref().unwrap_or(&chat),
-                            since,
-                            since_last || watch,
-                            watch,
-                            &mut frame_hash,
-                            &mut phase,
-                        )?
-                        .map(|sample| {
-                            coverage = Some((sample.screens, sample.stop, sample.anchor_found));
-                            (sample.rows, native::OCR_NAME, sample.note)
-                        })
-                    }
+                    let by_text = mac_history::read(
+                        &target,
+                        &settings,
+                        &dir,
+                        &scope,
+                        resolved.as_deref().unwrap_or(&chat),
+                        since,
+                        since_last || watch,
+                        &mut phase,
+                    )?
+                    .map(|sample| {
+                        coverage = Some((sample.screens, sample.stop, sample.anchor_found));
+                        (sample.rows, mac_history::PROVIDER, sample.note)
+                    });
                     #[cfg(not(target_os = "macos"))]
-                    {
+                    let by_text = None;
+                    if by_text.is_some() {
+                        by_text
+                    } else {
                         let capture_start = Instant::now();
                         let frame = native::capture(&target)?;
                         phase.insert("capture", capture_start.elapsed().as_millis());
                         let hash = digest(frame.as_raw());
+                        #[cfg(target_os = "macos")]
+                        scope.push_str(":screen"); // Its cursor is another kind of hash.
                         if watch && frame_hash.as_ref() == Some(&hash) {
                             None
                         } else {
-                            let sample = ocr::read(frame, &target, &settings, p, &mut phase)?;
+                            #[allow(unused_mut)]
+                            let mut sample = ocr::read(frame, &target, &settings, p, &mut phase)?;
                             // No result on timeout: retry this image on the next watch sample.
                             if !sample.0.is_empty() {
                                 frame_hash = Some(hash);
                             }
+                            #[cfg(target_os = "macos")]
+                            sample.2.get_or_insert(mac_history::SCREEN_NOTE);
                             Some(sample)
                         }
                     }

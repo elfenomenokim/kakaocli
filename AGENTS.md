@@ -45,6 +45,7 @@ mix). Nothing here needs the person except the steps listed as theirs.
 - `src/macos.rs` + `src/macos/room_list.rs`: macOS capture, Vision OCR, Accessibility.
 - `src/windows.rs`: Windows capture, WinOCR, clipboard-verified send.
 - `src/android.rs`: adb UI-automation read and share-picker send.
+- `src/mac_history.rs`: macOS reads from the Accessibility rows, extent and read position.
 - `src/ocr.rs`, `src/rapidocr.rs`, `src/rapidocr/db.rs`: OCR routing and local PP-OCR.
 - `src/provider.rs`, `src/keys.rs`: optional cloud providers and credential storage.
 - `src/index.rs`, `src/login.rs`, `src/account.rs`: room index, sign-in, account detection.
@@ -75,7 +76,8 @@ x64 with the pinned ONNX Runtime DLLs) and their SHA-256 manifests.
   change nothing.
 - Opening a room that is not open yet tries window messages first (no pointer, no activation),
   then the older short foreground click, and restores the previous window and pointer.
-- Reads return only the visible conversation; no history files, no protocol, no servers.
+- Reads return only the conversation in the named window (one view; on macOS the rows KakaoTalk
+  has loaded there, up to eight screens or 60 rows); no history files, no protocol, no servers.
 - A send requires `send_enabled = true`, the rate slot, and a verified paste/readback.
 - Keys live in the OS credential store or a `0600`/owner-ACL file; logs and `doctor`
   report sources, never values. Only anonymous match features or bubble geometry may

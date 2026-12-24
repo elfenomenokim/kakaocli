@@ -10,7 +10,7 @@ PUPPETEER=/tmp/mmdc-puppeteer.json
 printf '{"executablePath": "%s", "args": ["--no-sandbox"]}' "$SHELL_BIN" > "$PUPPETEER"
 
 LIGHT='{"flowchart":{"curve":"basis"},"theme":"base","themeVariables":{"primaryColor":"#FEE500","primaryTextColor":"#191600","primaryBorderColor":"#D9B800","lineColor":"#55524A","secondaryColor":"#FFF6BF","tertiaryColor":"#FFFBE0","fontFamily":"Helvetica, Arial, sans-serif"}}'
-DARK='{"flowchart":{"curve":"basis"},"theme":"base","darkMode":true,"themeVariables":{"primaryColor":"#FEE500","primaryTextColor":"#191600","primaryBorderColor":"#D9B800","lineColor":"#9AA0A6","secondaryColor":"#3A3A28","tertiaryColor":"#2A2A20","fontFamily":"Helvetica, Arial, sans-serif","background":"#1E1E2E"}}'
+DARK='{"flowchart":{"curve":"basis"},"theme":"base","darkMode":true,"themeVariables":{"primaryColor":"#FEE500","primaryTextColor":"#191600","primaryBorderColor":"#D9B800","lineColor":"#9AA0A6","secondaryColor":"#3A3A28","tertiaryColor":"#2A2A20","fontFamily":"Helvetica, Arial, sans-serif","background":"#1E1E2E","edgeLabelBackground":"#FFF6BF"}}'
 echo "$LIGHT" > /tmp/mmdc-light.json
 echo "$DARK" > /tmp/mmdc-dark.json
 
