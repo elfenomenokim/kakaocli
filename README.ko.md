@@ -203,8 +203,8 @@ Windows에서는 복사한 대화가 클립보드에 몇 밀리초 머문 뒤 �
 ## 동작 원리
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/elfenomenokim/kakaocli/main/docs/diagrams/command-flow.ko.dark.svg">
-  <img src="https://raw.githubusercontent.com/elfenomenokim/kakaocli/main/docs/diagrams/command-flow.ko.light.svg" alt="흐름: 명령이 방을 찾고, 플랫폼에 따라 카카오톡 원문이나 OCR이나 UI 노드로 읽어 결과를 냅니다. 보내기는 초안 가드를 지나 보낸 뒤 방을 다시 읽어 확인합니다">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/elfenomenokim/kakaocli/main/docs/diagrams/command-flow.ko.dark.png">
+  <img src="https://raw.githubusercontent.com/elfenomenokim/kakaocli/main/docs/diagrams/command-flow.ko.light.png" width="640" alt="흐름: 명령이 방을 찾고, 플랫폼에 따라 카카오톡 원문이나 OCR이나 UI 노드로 읽어 결과를 냅니다. 보내기는 초안 가드를 지나 보낸 뒤 방을 다시 읽어 확인합니다">
 </picture>
 
 보내기 전에 플랫폼별로 확인하는 것:

@@ -206,8 +206,8 @@ Android, and any read by OCR, takes the one visible screen. A Mac or Windows PC 
 ## How it works
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/elfenomenokim/kakaocli/main/docs/diagrams/command-flow.dark.svg">
-  <img src="https://raw.githubusercontent.com/elfenomenokim/kakaocli/main/docs/diagrams/command-flow.light.svg" alt="Flow: the command finds the room and reads KakaoTalk's own text, OCR or UI nodes depending on the platform. A send passes the draft guard and is checked by reading the room again">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/elfenomenokim/kakaocli/main/docs/diagrams/command-flow.dark.png">
+  <img src="https://raw.githubusercontent.com/elfenomenokim/kakaocli/main/docs/diagrams/command-flow.light.png" width="640" alt="Flow: the command finds the room and reads KakaoTalk's own text, OCR or UI nodes depending on the platform. A send passes the draft guard and is checked by reading the room again">
 </picture>
 
 What each platform checks before it sends:
