@@ -68,6 +68,41 @@ fn shown(text: &str) -> String {
     }
 }
 
+/// What KakaoTalk copies for a file that was sent.
+#[cfg(any(windows, test))]
+pub fn file_message(name: &str) -> String {
+    let kind = name.rsplit_once('.').map(|(_, kind)| kind.to_ascii_lowercase());
+    match kind.as_deref() {
+        Some("png" | "jpg" | "jpeg" | "gif" | "bmp") => "사진".into(),
+        Some("mp4" | "mov" | "avi" | "wmv" | "mkv") => "동영상".into(),
+        _ => format!("파일: {name}"),
+    }
+}
+
+/// How often a room copied by KakaoTalk holds each of these messages, whoever wrote it: the name of
+/// the account is not always known, or only as OCR read it. A long one counts by its beginning when
+/// KakaoTalk copied no more.
+pub fn count(rows: &[Record], sent: &[String]) -> Vec<usize> {
+    let plain = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let same = |copied: &str, sent: &str| {
+        let whole = plain(sent);
+        plain(copied) == whole
+            || may_be_cut(copied)
+                && whole.starts_with(plain(copied).trim_end_matches('.'))
+    };
+    sent.iter()
+        .map(|sent| {
+            let sent = shown(sent);
+            rows.iter()
+                .filter(|(row, _)| {
+                    matches!(row, Row::Message { texts, .. }
+                        if texts.iter().any(|text| same(text, &sent)))
+                })
+                .count()
+        })
+        .collect()
+}
+
 /// KakaoTalk copies some long messages only up to about 500 characters and "...".
 pub fn may_be_cut(text: &str) -> bool {
     text.trim_end().ends_with("...") && text.chars().count() >= 480
@@ -128,11 +163,11 @@ pub fn fill(
 }
 
 #[cfg(windows)]
-pub use live::{PROVIDER, read};
+pub use live::{PROVIDER, read, times_shown};
 
 #[cfg(windows)]
 mod live {
-    use super::{fill, may_be_cut, parse};
+    use super::{count, fill, may_be_cut, parse};
     use crate::{
         Window,
         history::{Sample, Scan},
@@ -144,6 +179,16 @@ mod live {
     pub const PROVIDER: &str = "kakaotalk-copy";
     const CUT_NOTE: &str = "a long message ends in \"...\": KakaoTalk may have copied only its beginning";
     const UNKNOWN: &str = "KakaoTalk copied the conversation in an unknown form; read one screen by OCR";
+
+    /// `count` over the messages KakaoTalk has loaded in the room now; nothing when it cannot be
+    /// copied.
+    pub fn times_shown(window: &Window, sent: &[String]) -> Option<Vec<usize>> {
+        // KakaoTalk copies nothing for the thread that has just sent it keys (5 of 5 times,
+        // measured 2026-12-24), and answers a fresh one at once.
+        let look = || RoomCopy::new(window).ok()?.text().ok()?.ok();
+        let text = std::thread::scope(|scope| scope.spawn(look).join().ok().flatten())?;
+        Some(count(&parse(&text, None)?, sent))
+    }
 
     /// Read a room from KakaoTalk's own copy of it. The inner error is the reason to use OCR.
     /// `opened`: this run opened the room, and it may stand at its first unread message.
@@ -266,6 +311,20 @@ mod tests {
                 ("민수", "오전 9:06", "[알 수 없는 메시지]"),
             ],
         );
+    }
+
+    #[test]
+    fn a_sent_message_is_found_whole_in_one_row() {
+        let copied = "[나 자신] [오후 6:01] 첫 줄\n둘째 줄\r\n[민수] [오후 6:01] 네\r\n[나 자신] [오후 6:02] 파일: 표 1.pdf\r\n";
+        let rows = parse(copied, Some("나 자신")).unwrap();
+        let sent = ["첫 줄\n둘째 줄", "네", "파일: 표 1.pdf", "첫 줄"].map(String::from);
+        assert_eq!(count(&rows, &sent), [1, 1, 1, 0]);
+        assert_eq!(file_message("표 1.pdf"), sent[2]);
+        assert_eq!(file_message("그림.PNG"), "사진");
+        let long = "가나다라 ".repeat(200);
+        let cut: String = long.chars().take(500).collect();
+        let rows = parse(&format!("[나 자신] [오후 6:03] {cut}...\r\n"), Some("나 자신")).unwrap();
+        assert_eq!(count(&rows, &[long]), [1]);
     }
 
     #[test]

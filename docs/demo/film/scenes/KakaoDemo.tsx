@@ -115,8 +115,8 @@ function Intro({p, t, ko}: Locale & {p: Palette; t: number}) {
 
 function Guards({p, t, ko}: Locale & {p: Palette; t: number}) {
   const cols = ko
-    ? [['안드로이드 공유 화면', '보낼 채팅방 확인', '카카오톡 공유 화면에서 이름이 정확히 일치하는 ‘나와의 채팅’을 고릅니다.'], ['PC 메시지 입력창', '작성 중이면 중단', '채팅방이 맞고 입력창이 비어 있을 때만 메시지를 입력합니다.']]
-    : [['ANDROID PICKER', 'Match the exact room', 'The app’s share picker selects the self chat by title.'], ['DESKTOP COMPOSER', 'Stop if there’s a draft', 'Match the room and verify an empty composer before typing.']];
+    ? [['안드로이드 공유 화면', '보낼 채팅방 확인', '카카오톡 공유 화면에서 이름이 정확히 일치하는 ‘나와의 채팅’을 고릅니다.'], ['PC 메시지 입력창', '작성 중이면 중단', '채팅방이 맞고 입력창이 비어 있을 때만 글을 넣습니다. --draft는 전송 전에 멈춥니다.']]
+    : [['ANDROID PICKER', 'Match the exact room', 'The app’s share picker selects the self chat by title.'], ['DESKTOP COMPOSER', 'Stop if there’s a draft', 'Match the room and verify an empty composer. --draft stops before sending.']];
   return <>
     <Head p={p} title={ko ? '보내기 전에 확인' : 'Check before sending'} note={ko ? '전송은 기본으로 꺼져 있습니다. 기기마다 확인 방식이 다릅니다.' : 'Send is off by default. The guards differ by platform.'} />
     <div style={{display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 22, marginTop: 33}}>{cols.map(([tag, head, body], i) => <div key={tag} style={{background: p.paper, border: `1px solid ${p.line}`, borderRadius: 18, padding: '26px 25px', minHeight: 153, opacity: interpolate(t, [i * 0.17, 0.22 + i * 0.17], [0, 1], clamp)}}>
@@ -130,12 +130,12 @@ function Platforms({p, ko}: Locale & {p: Palette}) {
     ['지원 환경', '읽는 방식', '보내는 방식'],
     ['안드로이드', '앱 화면의 글자 (ADB)', '카카오톡 공유 화면'],
     ['macOS', '카카오톡 원문 (손쉬운 사용)', '메시지 입력창'],
-    ['Windows', '카카오톡 원문 (복사)', '메시지 입력창'],
+    ['Windows', '카카오톡 원문 (복사)', '입력창, 파일 전송 창'],
   ] : [
     ['PLATFORM', 'READS THE APP WITH', 'SENDS THROUGH'],
     ['Android', 'Text on screen (ADB)', 'KakaoTalk share picker'],
     ['macOS', 'Original text (Accessibility)', 'Desktop composer'],
-    ['Windows', 'Original text (its own copy)', 'Desktop composer'],
+    ['Windows', 'Original text (its own copy)', 'Composer, file dialog'],
   ];
   return <>
     <Head p={p} title={ko ? '세 가지 환경에서 동작' : 'One CLI. Three platforms.'} note={ko ? '쓰던 기기에서 채팅방을 찾고, 메시지를 읽고 보냅니다.' : 'List, read and send on the device you already use.'} />

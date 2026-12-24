@@ -656,7 +656,7 @@ impl Drop for Foreground {
         }
     }
 }
-pub fn send(w: &Window, text: &str, idle: u64) -> Result<()> {
+pub fn send(w: &Window, text: &str, draft: bool, idle: u64) -> Result<()> {
     ensure!(ax_allowed(), "enable Accessibility for the terminal or CLI");
     guard(idle)?;
     let pid = i32::try_from(w.pid).unwrap_or_default();
@@ -714,23 +714,41 @@ pub fn send(w: &Window, text: &str, idle: u64) -> Result<()> {
         ax_string(&field, "AXValue").as_deref() == Some(""),
         "composer contains a draft or its contents are not verifiable"
     );
-    let mut units = Vec::new();
-    for c in text.chars() {
-        units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
-        if units.len() >= 16 {
-            unicode(pid, &units)?;
-            units.clear();
+    if text.contains('\n') {
+        // A typed line break could be the Return that sends, so the field gets the text at once.
+        ensure!(
+            unsafe {
+                AXUIElementSetAttributeValue(
+                    &field,
+                    &CFString::from_str("AXValue"),
+                    &CFString::from_str(text),
+                )
+            } == 0,
+            "KakaoTalk did not take a text of several lines; Return was not sent"
+        );
+    } else {
+        let mut units = Vec::new();
+        for c in text.chars() {
+            units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+            if units.len() >= 16 {
+                unicode(pid, &units)?;
+                units.clear();
+            }
         }
-    }
-    if !units.is_empty() {
-        unicode(pid, &units)?;
+        if !units.is_empty() {
+            unicode(pid, &units)?;
+        }
     }
     std::thread::sleep(Duration::from_millis(180));
     let actual = focus_edit(&ax, w)?;
     ensure!(
-        *actual == *field && ax_string(&actual, "AXValue").as_deref() == Some(text),
+        *actual == *field
+            && ax_string(&actual, "AXValue").is_some_and(|v| crate::lines_as_lf(&v) == text),
         "composer did not verify the full text; Return was not sent"
     );
+    if draft {
+        return Ok(());
+    }
     for key_down in [true, false] {
         let ev = CGEvent::new_keyboard_event(None, 36, key_down)
             .context("could not create Return event")?;

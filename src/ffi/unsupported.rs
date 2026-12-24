@@ -47,7 +47,7 @@ pub fn close_window(_: &Window) -> Result<()> {
 pub fn quit() -> Result<()> {
     unavailable()
 }
-pub fn send(_: &Window, _: &str, _: u64) -> Result<()> {
+pub fn send(_: &Window, _: &str, _: bool, _: u64) -> Result<()> {
     unavailable()
 }
 pub fn doctor() -> Map<String, Value> {

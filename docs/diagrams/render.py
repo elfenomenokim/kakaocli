@@ -28,6 +28,7 @@ WORDS = {
         result=("Time, sender, message", "text or JSON"),
         steps=[("Check the room", "the name has to match"),
                ("Check the message field", "stops if there is a draft"),
+               ("Put in the text or files", "--draft stops here"),
                ("Send", "off until you turn it on"),
                ("Read the room again", "reports if it arrived")]),
     ".ko": dict(
@@ -40,6 +41,7 @@ WORDS = {
         result=("시각, 보낸 사람, 내용", "텍스트 또는 JSON"),
         steps=[("채팅방 확인", "이름이 정확히 같아야 함"),
                ("입력창 확인", "쓰던 글이 있으면 멈춤"),
+               ("글이나 파일 넣기", "--draft는 여기서 멈춤"),
                ("보내기", "직접 켜기 전에는 꺼져 있음"),
                ("방을 다시 읽기", "도착했는지 알려 줌")]),
 }
@@ -80,13 +82,13 @@ def draw(words: dict, c: dict) -> str:
     box(left, 532, width, 76, c["paper"], c["line"])
     text(left + width / 2, 565, words["result"][0], 20, c["text"], 700)
     text(left + width / 2, 591, words["result"][1], 16, c["sub"])
-    # send: four steps in order
-    top, step, gap = 176, 84, 32
+    # send: five steps in order
+    top, step, gap = 176, 69.6, 21
     for i, (name, note) in enumerate(words["steps"]):
         y = top + i * (step + gap)
         box(right, y, width, step, c["paper"], c["line"])
-        text(right + width / 2, y + 36, name, 20, c["text"], 700)
-        text(right + width / 2, y + 62, note, 16, c["sub"])
+        text(right + width / 2, y + 30, name, 20, c["text"], 700)
+        text(right + width / 2, y + 54, note, 16, c["sub"])
         if i:
             arrow(right + width / 2, y - gap, y)
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">'

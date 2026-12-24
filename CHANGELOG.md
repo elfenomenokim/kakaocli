@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-24
+
+### Added
+
+- `send --draft` (macOS and Windows) puts the text into the empty message field of the exact room,
+  reads it back and stops. Nothing is sent: you look at it and press the send button. The room and
+  lock checks are the same as for a send, and a field that already holds a draft is refused. It does
+  not need `send_enabled`. The JSON says `drafted: true` and `enter_dispatched: false`.
+- `send --file PATH` (Windows), once for each file, gives files of one folder to KakaoTalk's own
+  "파일 전송" dialog. With `--draft` it stops there and reports the number and the names the dialog
+  shows; without it, it presses the dialog's send button and looks for the files in the room. Files
+  go first, then the text. A file that is missing, empty or not readable is refused before KakaoTalk
+  is touched. The clipboard is not used for files. Files and a text in one call take two places of the
+  rate limit at the start. When the text fails after the files went, the error says so.
+- `send` takes text of several lines on macOS and Windows and sends it as one message. Android still
+  takes one line and says so.
+
+### Changed
+
+- Windows: a send looks for its message in KakaoTalk's own copy of the room, not in a screenshot, so
+  a message that arrived is no longer reported as unverified because OCR misread it. OCR is used only
+  when there is no copy, for example with a picture or files on the clipboard.
+
+### Fixed
+
+- Windows: `send` into a minimized room restores it. It was refused as two rooms of one name.
+
 ## [0.1.12] - 2026-12-24
 
 ### Changed

@@ -162,8 +162,15 @@ enum Verb {
     Send {
         #[arg(long)]
         chat: String,
+        /// The message; line breaks stay inside one message (macOS and Windows).
+        #[arg(long, required_unless_present = "file")]
+        text: Option<String>,
+        /// Windows: a file to give KakaoTalk; repeat it for more. Files go before the text.
+        #[arg(long, value_name = "PATH")]
+        file: Vec<PathBuf>,
+        /// Prepare the message in the room and stop: nothing is sent, the person presses 전송.
         #[arg(long)]
-        text: String,
+        draft: bool,
         /// Use the Android self-chat route with the exact self-chat title from --chat.
         #[arg(long = "self")]
         self_chat: bool,
@@ -545,13 +552,75 @@ fn snapshot_new(
         anchor_found,
     ))
 }
+/// Line ends as `\n`: a shell gives CRLF, a RichEdit CR.
+pub(crate) fn lines_as_lf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+fn sendable(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.encode_utf16().count() <= 4000
+        && !text.chars().any(|c| c.is_control() && c != '\n')
+}
+/// The absolute path of a file that has content and can be read.
+fn readable_file(path: &Path) -> Result<PathBuf> {
+    use std::io::Read;
+    let shown = path.display();
+    let mut first = [0];
+    ensure!(path.is_file(), "no such file: {shown}; nothing was touched");
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut first))
+        .with_context(|| format!("cannot read {shown}; nothing was touched"))?;
+    ensure!(n == 1, "the file is empty: {shown}; nothing was touched");
+    Ok(std::path::absolute(path)?)
+}
+
 /// How long a desktop send waits for the room to show the new bubble.
 const DELIVERY_TIMEOUT: Duration = Duration::from_millis(2500);
+/// The same for files, which are uploaded first.
+#[cfg(windows)]
+const FILE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Delivery {
     verified: bool,
     note: &'static str,
     waited_ms: u128,
+}
+
+/// What the room held of the messages before they were sent, by KakaoTalk's own copy (Windows).
+struct RoomBefore {
+    sent: Vec<String>,
+    before: Vec<usize>,
+}
+impl RoomBefore {
+    #[cfg(windows)]
+    fn new(w: &Window, sent: Vec<String>) -> Option<Self> {
+        let before = win_history::times_shown(w, &sent)?;
+        Some(Self { sent, before })
+    }
+    #[cfg(not(windows))]
+    fn new(_: &Window, _: Vec<String>) -> Option<Self> {
+        None
+    }
+    /// Whether the room holds every message in addition to what it held; nothing when it gives no copy.
+    fn arrived(&self, w: &Window, limit: Duration) -> Option<bool> {
+        let started = Instant::now();
+        let mut seen = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(300));
+            #[cfg(windows)]
+            let now = win_history::times_shown(w, &self.sent);
+            #[cfg(not(windows))]
+            let now = { let _ = (w, &self.sent); None::<Vec<usize>> };
+            if let Some(now) = now {
+                let new = |i: usize| self.sent.iter().filter(|s| **s == self.sent[i]).count();
+                let all = (0..now.len()).all(|i| now[i] >= self.before[i] + new(i));
+                seen = Some(all);
+            }
+            if seen == Some(true) || started.elapsed() >= limit {
+                return seen;
+            }
+        }
+    }
 }
 
 /// True when the newest bubble on our side of the room is the exact sent text.
@@ -577,12 +646,14 @@ fn newest_own_line_is(rows: &[Message], sent: &str) -> bool {
 /// frame that differs from the pre-send capture shows the sent text as the
 /// newest own line. Local OCR only, and bounded by `DELIVERY_TIMEOUT`; any
 /// other outcome stays unverified with the reason in `note`.
+/// On Windows KakaoTalk's own copy of the room is asked first, and OCR only when it gives none.
 fn verify_delivery(
     settings: &Settings,
     p: &Profile,
     w: &Window,
     text: &str,
     baseline: Option<&str>,
+    copied: Option<&RoomBefore>,
 ) -> Delivery {
     let started = Instant::now();
     let unverified = |note| Delivery {
@@ -590,6 +661,15 @@ fn verify_delivery(
         note,
         waited_ms: started.elapsed().as_millis(),
     };
+    if let Some(copied) = copied
+        && let Some(seen) = copied.arrived(w, DELIVERY_TIMEOUT)
+    {
+        return Delivery {
+            verified: seen,
+            note: if seen { "seen_in_room_copy" } else { "no_new_message_seen" },
+            waited_ms: started.elapsed().as_millis(),
+        };
+    }
     let Some(baseline) = baseline else {
         return unverified("read_back_unavailable");
     };
@@ -621,8 +701,40 @@ fn verify_delivery(
     }
 }
 
-fn use_send_slot(dir: &Path, s: &Settings) -> Result<std::fs::File> {
+/// Enter was given to Windows and it is not known whether it arrived.
+#[cfg(windows)]
+#[derive(Debug)]
+struct MaybeSent;
+#[cfg(windows)]
+impl std::fmt::Display for MaybeSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Enter may have been pressed; look at the room before you send the text again")
+    }
+}
+/// The files are out, so an error of the text must not read as if nothing had happened.
+#[cfg(windows)]
+fn text_failed_after_files(seen: bool, cause: &anyhow::Error) -> anyhow::Error {
+    let files = if seen {
+        "the files were sent"
+    } else {
+        "the files were given to KakaoTalk to send, but not seen in the room"
+    };
+    let text = if cause.is::<MaybeSent>() {
+        "it is not known whether the text was sent"
+    } else {
+        "the text was not"
+    };
+    anyhow::anyhow!("{files}; {text}: {cause:#}. Do not send the files again without a look at the room")
+}
+
+/// Take the rate slots for this many messages at once, or none of them.
+fn use_send_slots(dir: &Path, s: &Settings, messages: u32) -> Result<std::fs::File> {
     use std::io::Read;
+    ensure!(
+        messages <= s.send_burst,
+        "send_burst = {} never allows files and a text in one call; send the files and the text apart; nothing was sent",
+        s.send_burst
+    );
     let mut f = state_file(dir, "send-rate")?;
     let mut raw = String::new();
     (&mut f).take(128).read_to_string(&mut raw)?;
@@ -633,17 +745,17 @@ fn use_send_slot(dir: &Path, s: &Settings) -> Result<std::fs::File> {
     } else {
         raw.parse::<u64>().context("invalid send-rate state")?
     };
-    let next = now.max(earliest).saturating_add(period);
+    let next = now.max(earliest).saturating_add(period.saturating_mul(messages.into()));
     ensure!(
         next.saturating_sub(now) <= period.saturating_mul(s.send_burst.into()),
-        "send rate limit reached; wait before sending again"
+        "send rate limit reached; nothing was sent; wait before sending again"
     );
     save(&mut f, &next.to_string())?;
     Ok(f)
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     let fmt = if cli.json { Format::Json } else { cli.format };
     let dir = data_path()?;
     let path = cli
@@ -684,17 +796,23 @@ fn run() -> Result<()> {
     if let Verb::Send {
         chat,
         text,
+        file,
+        draft,
         dry_run: true,
         self_chat,
         ..
     } = &cli.verb
     {
         ensure!(!self_chat || cli.android, "--self requires --android");
-        return out(
-            fmt,
-            &json!({"dry_run": true, "chat": chat, "would_paste": text,
-            "send_enabled": settings.send_enabled, "self": self_chat, "platform": if cli.android { "android" } else { std::env::consts::OS }}),
-        );
+        let mut value = json!({"dry_run": true, "chat": chat, "would_paste": text,
+            "send_enabled": settings.send_enabled, "self": self_chat, "platform": if cli.android { "android" } else { std::env::consts::OS }});
+        if !file.is_empty() {
+            value["would_attach"] = json!(file);
+        }
+        if *draft {
+            value["draft"] = json!(true);
+        }
+        return out(fmt, &value);
     }
     if let Verb::Login {
         confirm_logout,
@@ -767,20 +885,42 @@ fn run() -> Result<()> {
     if let Verb::Send {
         chat,
         text,
+        file,
+        draft,
         self_chat,
         ..
-    } = &cli.verb
+    } = &mut cli.verb
     {
-        ensure!(!self_chat || cli.android, "--self requires --android");
+        ensure!(!*self_chat || cli.android, "--self requires --android");
         ensure!(
-            settings.send_enabled,
+            settings.send_enabled || *draft,
             "send is disabled; set send_enabled = true in config.toml"
         );
+        if let Some(text) = text {
+            *text = lines_as_lf(text);
+            ensure!(
+                sendable(text),
+                "send needs a nonempty text of at most 4000 UTF-16 units, without control characters other than line breaks"
+            );
+            ensure!(
+                !cli.android || !text.contains('\n'),
+                "an Android send takes one line; send several lines from a Mac or Windows PC"
+            );
+        }
         ensure!(
-            !text.trim().is_empty()
-                && text.encode_utf16().count() <= 4000
-                && !text.chars().any(char::is_control),
-            "send needs one nonempty line of at most 4000 UTF-16 units"
+            !cli.android || !*draft && file.is_empty(),
+            "--draft and --file need KakaoTalk on a PC; an Android send does not have them"
+        );
+        ensure!(
+            file.is_empty() || cfg!(windows),
+            "--file works on Windows only; nothing was touched"
+        );
+        for path in file.iter_mut() {
+            *path = readable_file(path)?;
+        }
+        ensure!(
+            file.iter().all(|f| f.parent() == file[0].parent()),
+            "KakaoTalk takes files of one folder at a time; put them in one folder or send each folder apart; nothing was touched"
         );
         ensure!(!normal(chat).is_empty(), "chat must not be empty");
     }
@@ -1229,13 +1369,16 @@ fn run() -> Result<()> {
         Verb::Send {
             chat,
             text,
+            file,
+            draft,
             self_chat,
             require_open,
             ..
         } => {
             let chat = normal(&chat);
+            let text = text.unwrap_or_default();
             if let Some(device) = &adb {
-                let _slot = use_send_slot(&dir, &settings)?;
+                let _slot = use_send_slots(&dir, &settings, 1)?;
                 let report = if self_chat {
                     device.send_self(&chat, &text)?
                 } else {
@@ -1246,6 +1389,24 @@ fn run() -> Result<()> {
                     &json!({"chat": chat, "text": report.text, "route": report.route,
                     "appeared": report.appeared, "timing_ms": report.timing_ms}),
                 );
+            }
+            // Files and a text are two messages: both slots are there before KakaoTalk is touched, so
+            // the limit cannot stop the text after the files went.
+            let slots = if draft || file.is_empty() {
+                None
+            } else {
+                Some(use_send_slots(&dir, &settings, 1 + u32::from(!text.is_empty()))?)
+            };
+            // A minimized room is open: it comes back as it is, without a search.
+            #[cfg(windows)]
+            if !native::windows()?.iter().any(|w| exact_room(p, &chat, w, false)) {
+                let mut same = native::minimized()
+                    .into_iter()
+                    .filter(|w| exact_room(p, &chat, w, false));
+                if let Some(room) = same.next() {
+                    ensure!(same.next().is_none(), native::SAME_NAME);
+                    native::restore(&room)?;
+                }
             }
             let mut exact = native::windows()?
                 .into_iter()
@@ -1287,18 +1448,84 @@ fn run() -> Result<()> {
                 }
             };
             native::guard(idle)?;
-            let _slot = use_send_slot(&dir, &settings)?;
+            let mut value = json!({"chat": chat});
+            #[cfg(windows)]
+            let mut files_sent = None;
+            #[cfg(windows)]
+            if !file.is_empty() {
+                let names: Vec<String> = file
+                    .iter()
+                    .filter_map(|f| Some(f.file_name()?.to_string_lossy().into_owned()))
+                    .collect();
+                let copied = if draft {
+                    None
+                } else {
+                    let sent = names.iter().map(|name| win_history::file_message(name)).collect();
+                    RoomBefore::new(&w, sent)
+                };
+                let dialog = native::attach(&w, &file, idle)?;
+                value["files"] = json!(names);
+                value["dialog_file_count"] = json!(dialog.count);
+                value["dialog_file_names"] = json!(dialog.names);
+                if draft {
+                    value["drafted"] = json!(true);
+                    value["enter_dispatched"] = json!(false);
+                    value["text_pending"] = json!(!text.is_empty());
+                    value["note"] = json!(if text.is_empty() {
+                        "nothing was sent; KakaoTalk's file dialog is open and waits for its send button"
+                    } else {
+                        "nothing was sent; KakaoTalk's file dialog is open and waits for its send button. The text is still to do: run send --draft with the text alone after that"
+                    });
+                    return out(fmt, &value);
+                }
+                dialog.send().map_err(|e| match text.is_empty() {
+                    true => e,
+                    false => anyhow::anyhow!("{e:#}. The text was not sent"),
+                })?;
+                let seen = copied.and_then(|copied| copied.arrived(&w, FILE_TIMEOUT));
+                value["files_dispatched"] = json!(true);
+                value["files_verified"] = json!(seen == Some(true));
+                value["files_note"] = json!(match seen {
+                    Some(true) => "seen_in_room_copy",
+                    Some(false) => "no_new_message_seen",
+                    None => "read_back_unavailable",
+                });
+                if text.is_empty() {
+                    return out(fmt, &value);
+                }
+                files_sent = Some(seen == Some(true));
+            }
+            value["text"] = json!(text);
+            if draft {
+                native::send(&w, &text, true, idle)?;
+                value["drafted"] = json!(true);
+                value["enter_dispatched"] = json!(false);
+                value["note"] =
+                    json!("nothing was sent; the text is in the message field of the room");
+                return out(fmt, &value);
+            }
+            let _slots = match slots {
+                Some(slots) => slots,
+                None => use_send_slots(&dir, &settings, 1)?,
+            };
+            let copied = RoomBefore::new(&w, vec![text.clone()]);
             // A delivery claim needs a before/after difference: capture the room
             // before Return and accept a read-back only from a frame that changed.
             let baseline = native::capture(&w).ok().map(|f| digest(f.as_raw()));
-            native::send(&w, &text, idle)?;
-            let delivery = verify_delivery(&settings, p, &w, &text, baseline.as_deref());
-            out(
-                fmt,
-                &json!({"chat": chat, "text": text, "enter_dispatched": true,
-                    "delivery_verified": delivery.verified, "delivery_note": delivery.note,
-                    "delivery_wait_ms": delivery.waited_ms}),
-            )?;
+            let sent = native::send(&w, &text, false, idle);
+            #[cfg(windows)]
+            let sent = sent.map_err(|e| match files_sent {
+                Some(seen) => text_failed_after_files(seen, &e),
+                None => e,
+            });
+            sent?;
+            let delivery =
+                verify_delivery(&settings, p, &w, &text, baseline.as_deref(), copied.as_ref());
+            value["enter_dispatched"] = json!(true);
+            value["delivery_verified"] = json!(delivery.verified);
+            value["delivery_note"] = json!(delivery.note);
+            value["delivery_wait_ms"] = json!(delivery.waited_ms);
+            out(fmt, &value)?;
         }
         Verb::Doctor | Verb::Keys { .. } | Verb::Login { .. } | Verb::Setup { .. } => {
             unreachable!()
@@ -1435,6 +1662,20 @@ mod tests {
         }
         assert!(!newest_own_line_is(&[], "anything"));
         assert!(!newest_own_line_is(&serde_json::from_str::<Vec<Message>>(readback_fixtures::MAC_REPLY_AFTER).unwrap(), "  "));
+    }
+
+    #[test]
+    fn files_and_text_take_both_slots_or_none() {
+        let dir = std::env::temp_dir().join(format!("kakaocli-slots-test-{}", std::process::id()));
+        let limits = |send_burst| Settings { send_interval_seconds: 60, send_burst, ..Settings::default() };
+        let never = use_send_slots(&dir, &limits(1), 2).unwrap_err().to_string();
+        assert!(never.contains("apart"), "{never}");
+        // The refusals took nothing: after one message a pair no longer fits, a single one does.
+        drop(use_send_slots(&dir, &limits(2), 1).unwrap());
+        assert!(use_send_slots(&dir, &limits(2), 2).is_err());
+        drop(use_send_slots(&dir, &limits(2), 1).unwrap());
+        assert!(use_send_slots(&dir, &limits(2), 1).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

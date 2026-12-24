@@ -151,6 +151,16 @@ pub fn minimized() -> Vec<Window> {
     };
     found.into_iter().filter_map(window).filter(|w| !w.title.is_empty()).collect()
 }
+/// Show a minimized room again, without activating it.
+pub fn restore(w: &Window) -> Result<()> {
+    guard(0)?;
+    let h = same_window(w)?;
+    let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+    wait_until(Duration::from_secs(2), || {
+        windows().ok()?.iter().any(|now| now.id == w.id).then_some(())
+    })
+    .context("KakaoTalk did not show the minimized room again; open it and try again")
+}
 /// A minimized room shown behind every other window for one capture, without activating it.
 pub struct Shown(HWND);
 impl Shown {
@@ -1361,8 +1371,10 @@ fn focused_edit(h: HWND) -> Result<HWND> {
     );
     Ok(focus)
 }
+/// The text of the message field, with line ends as `\n` (a RichEdit gives CR or CRLF).
 fn edit_text(focus: HWND) -> Result<String> {
-    let mut buf = vec![0u16; 4097];
+    // The longest message, when every other character is a line break.
+    let mut buf = vec![0u16; 8193];
     let mut n = 0usize;
     let call = unsafe {
         SendMessageTimeoutW(
@@ -1379,7 +1391,7 @@ fn edit_text(focus: HWND) -> Result<String> {
         call.0 != 0 && n < buf.len(),
         "could not verify the contents of the KakaoTalk message field"
     );
-    Ok(String::from_utf16_lossy(&buf[..n]))
+    Ok(crate::lines_as_lf(&String::from_utf16_lossy(&buf[..n])))
 }
 
 fn composer_empty(_w: &Window, edit: HWND) -> Result<bool> {
@@ -2282,6 +2294,24 @@ fn set_control_text(h: HWND, text: &str) -> Result<()> {
         )
     };
     ensure!(sent.0 != 0, "KakaoTalk did not accept the search text");
+    Ok(())
+}
+/// Put a text at the caret of an edit control, as a paste does.
+fn insert_text(h: HWND, text: &str) -> Result<()> {
+    const EM_REPLACESEL: u32 = 0x00c2;
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            h,
+            EM_REPLACESEL,
+            WPARAM(1),
+            LPARAM(wide.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            600,
+            None,
+        )
+    };
+    ensure!(sent.0 != 0, "KakaoTalk did not accept the text; nothing was sent");
     Ok(())
 }
 /// Two rooms of one name, or a search that could not be read: nothing is opened by guess.
@@ -3284,9 +3314,10 @@ fn composer_point(w: &Window, h: HWND) -> Result<POINT> {
     }
     bail!("KakaoTalk message input was not found; open the exact chat and unlock the PC")
 }
-pub fn send(w: &Window, text: &str, min_idle: u64) -> Result<()> {
+/// The empty message field of the exact room with the keyboard in it. The person's window and
+/// pointer come back when the `Focus` is dropped.
+fn compose(w: &Window, min_idle: u64) -> Result<(Focus, HWND)> {
     guard(min_idle)?;
-    let _dpi = Dpi::aware();
     let h = checked_window(w)?;
     let mut focus = Focus {
         old: unsafe { GetForegroundWindow() },
@@ -3317,15 +3348,29 @@ pub fn send(w: &Window, text: &str, min_idle: u64) -> Result<()> {
         composer_empty(w, edit)?,
         "the message field already has a draft; stopped"
     );
+    Ok((focus, edit))
+}
+/// Put a text into the empty message field of the exact room, read it back and, unless it is a
+/// `draft`, press Enter.
+pub fn send(w: &Window, text: &str, draft: bool, min_idle: u64) -> Result<()> {
+    let _dpi = Dpi::aware();
+    let (_focus, edit) = compose(w, min_idle)?;
     let last = last_input()?;
     let mut clip = Clipboard::new()?;
     // A rich clipboard is never overwritten. Type the text instead; this also
     // removes the clipboard from the send path when it holds an image or files.
     let mut pasted = false;
-    match clip.install(text) {
+    let lines = text.replace('\n', "\r\n");
+    match clip.install(&lines) {
         Ok(()) => pasted = true,
         Err(error) if format!("{error:#}").contains("not plain text") => {
-            unicode_text(text)?;
+            if text.contains('\n') {
+                // A typed line break would be the Enter that sends. The field takes the whole text as
+                // one change; after a WM_SETTEXT KakaoTalk still counted it as empty.
+                insert_text(edit, &lines)?;
+            } else {
+                unicode_text(text)?;
+            }
             std::thread::sleep(Duration::from_millis(120));
         }
         Err(error) => return Err(error),
@@ -3360,8 +3405,233 @@ pub fn send(w: &Window, text: &str, min_idle: u64) -> Result<()> {
         focused_edit(check_send_focus(w)?)? == edit && edit_text(edit)? == text,
         "message field changed before Enter"
     );
-    inject(&[key(VK_RETURN, false), key(VK_RETURN, true)])?;
+    if !draft {
+        inject(&[key(VK_RETURN, false), key(VK_RETURN, true)]).context(crate::MaybeSent)?;
+    }
     Ok(())
+}
+
+/// KakaoTalk's own "파일 전송" dialog with the files in it. Nothing is sent before its button.
+pub struct FileDialog {
+    room: HWND,
+    window: Window,
+    button: Option<[f64; 2]>,
+    /// The number on its button, when it could be read.
+    pub count: Option<usize>,
+    /// The names it shows, as OCR read them.
+    pub names: Vec<String>,
+}
+/// Windows KakaoTalk has open over the room, by class.
+fn owned_by(room: HWND) -> Vec<(HWND, String)> {
+    unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
+        let (room, found) = unsafe { &mut *(data.0 as *mut (HWND, Vec<(HWND, String)>)) };
+        if unsafe { IsWindowVisible(h) }.as_bool()
+            && unsafe { GetWindow(h, GW_OWNER) }.is_ok_and(|owner| owner == *room)
+        {
+            let mut name = [0u16; 128];
+            let n = unsafe { GetClassNameW(h, &mut name) }.max(0) as usize;
+            found.push((h, String::from_utf16_lossy(&name[..n])));
+        }
+        BOOL(1)
+    }
+    let mut state = (room, Vec::new());
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM(&mut state as *mut _ as isize));
+    }
+    state.1
+}
+fn wait_until<T>(limit: Duration, mut look: impl FnMut() -> Option<T>) -> Option<T> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(found) = look() {
+            return Some(found);
+        }
+        if started.elapsed() >= limit {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+/// The file picker of Windows that KakaoTalk opened; it is cancelled unless it was answered.
+struct Picker(HWND);
+impl Picker {
+    const NAME_FIELD: i32 = 1148;
+    fn press(&self, id: i32) -> Result<()> {
+        unsafe { PostMessageW(Some(self.0), WM_COMMAND, WPARAM(id as usize), LPARAM(0))? };
+        Ok(())
+    }
+    fn open(&self) -> bool {
+        unsafe { IsWindow(Some(self.0)).as_bool() && IsWindowVisible(self.0).as_bool() }
+    }
+    fn name_field(&self) -> Option<HWND> {
+        let combo = unsafe { GetDlgItem(Some(self.0), Self::NAME_FIELD) }.ok()?;
+        let inner = unsafe { FindWindowExW(Some(combo), None, w!("ComboBox"), None) }.unwrap_or(combo);
+        unsafe { FindWindowExW(Some(inner), None, w!("Edit"), None) }.ok()
+    }
+}
+impl Drop for Picker {
+    fn drop(&mut self) {
+        // Its own message ("file not found") lies over it and goes first.
+        for (message, _) in owned_by(self.0) {
+            let _ = unsafe { PostMessageW(Some(message), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            wait_until(Duration::from_secs(1), || owned_by(self.0).is_empty().then_some(()));
+        }
+        if self.open() {
+            let _ = self.press(IDCANCEL.0);
+            wait_until(Duration::from_secs(1), || (!self.open()).then_some(()));
+        }
+    }
+}
+/// Give KakaoTalk the files through its own Ctrl+T and stop at its "파일 전송" dialog.
+///
+/// A pasted file list is not used: KakaoTalk 26.10 took Ctrl+V with files and did nothing
+/// (measured 2026-12-24 with four forms of the list, sent as keys and as messages), and
+/// `WM_PASTE` puts an object into the message field. This way needs no clipboard either.
+pub fn attach(w: &Window, files: &[PathBuf], min_idle: u64) -> Result<FileDialog> {
+    let list = match files {
+        [one] => one.display().to_string(),
+        many => many.iter().map(|f| format!("\"{}\"", f.display())).collect::<Vec<_>>().join(" "),
+    };
+    ensure!(
+        list.encode_utf16().count() <= 4000,
+        "the file paths are too long for one KakaoTalk file window; send fewer at a time"
+    );
+    let _dpi = Dpi::aware();
+    let (_focus, edit) = compose(w, min_idle)?;
+    let room = checked_window(w)?;
+    ensure!(
+        owned_by(room).is_empty(),
+        "KakaoTalk already shows a dialog over the room; close it first"
+    );
+    ensure!(
+        focused_edit(check_send_focus(w)?)? == edit,
+        "conversation input changed before the files"
+    );
+    let t = VIRTUAL_KEY(b'T' as u16);
+    inject(&[key(VK_CONTROL, false), key(t, false), key(t, true), key(VK_CONTROL, true)])?;
+    let picker = wait_until(Duration::from_secs(4), || {
+        owned_by(room).into_iter().find(|(_, class)| class == "#32770")
+    })
+    .map(|(h, _)| Picker(h))
+    .context("KakaoTalk did not open its file window; nothing was sent")?;
+    let field = wait_until(Duration::from_secs(2), || picker.name_field())
+        .context("KakaoTalk's file window has no name field; nothing was sent")?;
+    set_control_text(field, &list)?;
+    ensure!(
+        control_text(field)? == list,
+        "KakaoTalk's file window did not take the file names; nothing was sent"
+    );
+    picker.press(IDOK.0)?;
+    let shown = wait_until(Duration::from_secs(5), || {
+        if !owned_by(picker.0).is_empty() {
+            return Some(None);
+        }
+        owned_by(room).into_iter().find(|(_, class)| class.starts_with("EVA_Window")).map(Some)
+    })
+    .flatten();
+    ensure!(
+        !picker.open(),
+        "KakaoTalk's file window did not accept the files; nothing was sent"
+    );
+    let (dialog, _) = shown.context(
+        "KakaoTalk showed no \"파일 전송\" dialog after it took the files; look at the room, they may have been sent",
+    )?;
+    // It grows to its size while it opens.
+    let mut size = [0; 4];
+    wait_until(Duration::from_secs(1), || {
+        std::thread::sleep(Duration::from_millis(120));
+        let now = rect(dialog).ok()?;
+        (std::mem::replace(&mut size, now) == now).then_some(())
+    });
+    let window = Window { id: dialog.0 as usize, pid: w.pid, title: window_title(dialog), rect: size, front: true };
+    let lines = capture(&window).and_then(|frame| ocr(&frame)).unwrap_or_default();
+    let (count, button) = send_button(&lines);
+    let names = shown_names(&lines);
+    let dialog = FileDialog { room, window, button, count, names };
+    if let Some(n) = dialog.count.filter(|n| *n != files.len()) {
+        dialog.cancel();
+        bail!("KakaoTalk's dialog shows {n} files instead of {}; it was cancelled and nothing was sent", files.len());
+    }
+    Ok(dialog)
+}
+/// The number and the place of the "2개 전송" button.
+fn send_button(lines: &[Line]) -> (Option<usize>, Option<[f64; 2]>) {
+    lines
+        .iter()
+        .rev()
+        .find_map(|line| {
+            let text: String = line.text.chars().filter(|c| !c.is_whitespace()).collect();
+            let count = text.strip_suffix("전송")?.strip_suffix('개')?.parse().ok()?;
+            let [x, y, width, height] = line.rect.map(f64::from);
+            Some((Some(count), Some([x + width / 2.0, y + height / 2.0])))
+        })
+        .unwrap_or_default()
+}
+/// The lines between the heading and the button that are no file size.
+fn shown_names(lines: &[Line]) -> Vec<String> {
+    let text = |line: &Line| line.text.trim().to_string();
+    // "4KB", "439bytes", also when OCR misreads the end.
+    let size = |s: &str| {
+        let number = |c: char| c.is_ascii_digit() || ".,".contains(c) || c.is_whitespace();
+        s.starts_with(|c: char| c.is_ascii_digit())
+            && s.trim_start_matches(number).starts_with(['K', 'M', 'G', 'B', 'k', 'm', 'g', 'b'])
+    };
+    let mut rows: Vec<&Line> = lines.iter().filter(|line| (0.18..0.80).contains(&line.rect[1])).collect();
+    rows.sort_by(|a, b| a.rect[1].total_cmp(&b.rect[1]));
+    rows.into_iter()
+        .filter(|line| send_button(std::slice::from_ref(*line)).0.is_none())
+        .map(text)
+        .filter(|s| s.chars().count() > 2 && !size(s) && s.replace(' ', "") != "파일전송")
+        .collect()
+}
+#[cfg(test)]
+#[test]
+fn the_file_dialog_tells_its_number_and_names() {
+    let line = |text: &str, y: f32| Line { text: text.into(), rect: [0.1, y, 0.4, 0.05], score: None };
+    let lines = [
+        line("파일 전송", 0.12), line("표 1.pdf", 0.29), line("4KB", 0.37), line("표 2.pdf", 0.53),
+        line("439b)es", 0.62), line("2 개 전송", 0.78),
+    ];
+    let (count, at) = send_button(&lines);
+    assert_eq!(count, Some(2));
+    assert!(at.is_some_and(|[_, y]| y > 0.78));
+    assert_eq!(shown_names(&lines), ["표 1.pdf", "표 2.pdf"]);
+    // The heading is no button.
+    assert_eq!(send_button(&lines[..1]).0, None);
+}
+impl FileDialog {
+    fn gone(&self) -> bool {
+        let h = hwnd(self.window.id);
+        !unsafe { IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() }
+    }
+    pub fn cancel(&self) {
+        let _ = unsafe { PostMessageW(Some(hwnd(self.window.id)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        wait_until(Duration::from_secs(1), || self.gone().then_some(()));
+    }
+    /// Press its send button once.
+    pub fn send(self) -> Result<()> {
+        let Some([x, y]) = self.button else {
+            self.cancel();
+            bail!("the send button of KakaoTalk's file dialog could not be read; it was cancelled and nothing was sent");
+        };
+        // It ignores a posted click (measured 2026-12-24).
+        click_window(&self.window, [x, y], 0, 1).context(
+            "the send button of KakaoTalk's file dialog was not pressed for certain; look at the room before you send the files again",
+        )?;
+        ensure!(
+            wait_until(Duration::from_secs(3), || self.gone().then_some(())).is_some(),
+            "KakaoTalk's file dialog is still open after its send button was pressed; the files may have been sent, look at the room"
+        );
+        // Several pictures: "사진 묶어보내기" asks for a setting of the person, once.
+        let more = wait_until(Duration::from_millis(700), || {
+            (!owned_by(self.room).is_empty()).then_some(())
+        });
+        ensure!(
+            more.is_none(),
+            "KakaoTalk asks one more question over the room (for several pictures: 사진 묶어보내기); the files wait for the person's answer there"
+        );
+        Ok(())
+    }
 }
 
 /// The account KakaoTalk last signed in on this PC.

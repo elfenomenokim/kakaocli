@@ -37,6 +37,7 @@ Nothing is installed on the phone.
 - **Read a room from the terminal.** `kakaocli read --chat "Project team"` prints the newest messages as text, JSON or JSONL. `--since-last` and `--watch` give you only what is new.
 - **The original text on a Mac or Windows PC.** Text, sender and time come straight from KakaoTalk, without screen recognition, one message per bubble. `--since 09:00` reads only today's messages from that time on.
 - **Send a message, guarded.** Off by default. When you turn it on, every send is tied to the exact room, rate-limited, and refused when anything looks unsafe (see [Safety](#safety-what-it-does-and-does-not-touch)).
+- **Or only prepare it.** `send --draft` puts the text, or on Windows the files, into the room and stops. You look and press the send button yourself.
 - **Find rooms the way you think of them.** Exact name, prefix, substring or Korean initial consonants (`ㅎㄱㄷ`), from a local name index. Ambiguous? It stops and lists candidates; it never guesses a recipient.
 - **Works on the device you have.** Android phone/tablet over adb, a Mac, or a Windows PC — each independent, no account, API key or cloud service required.
 - **Tells you when it is unsure.** Times and senders come back `null` rather than invented; `doctor` says exactly which permission or engine is missing.
@@ -60,9 +61,9 @@ KakaoTalk shows your messages in its app and gives a script no way in. The offic
 **It does:**
 
 - **Read only the conversation in the one KakaoTalk window** it was asked about, never another room or app. [Where a read stops](#where-a-read-stops) has the extent.
-- **Refuse to send** until you set `send_enabled = true` in your config. `--dry-run` shows what would be sent without touching the app or the clipboard.
+- **Refuse to send** until you set `send_enabled = true` in your config. `--draft` works without it, because it never sends. `--dry-run` shows what would be sent without touching the app or the clipboard.
 - **Verify before it types.** Desktop: the exact room window must be the one named and the message field must be empty (it will not overwrite an unsent draft); the text is read back from the field before Enter. Android: the room must be an exact title row in Kakao's own share picker. All platforms: a cross-invocation rate limit, and on desktop an unlocked-screen check.
-- **Never claim delivery it did not see.** After Return a desktop send reads the room back with local OCR and sets `delivery_verified: true` only when the newest own bubble is the exact sent text (seen within 2.5 s); otherwise it reports `false` with a `delivery_note` reason. An Android send reports `appeared` after reading the room back. Read the room afterwards if it matters.
+- **Never claim delivery it did not see.** After Return a desktop send reads the room again for up to 2.5 s and sets `delivery_verified: true` only when the exact sent text is there: on Windows one more time than before in KakaoTalk's own copy of the room, on a Mac (and on Windows without a copy) in your newest bubble by local OCR. Otherwise it reports `false` with a `delivery_note` reason. An Android send reports `appeared` after reading the room back. Read the room afterwards if it matters.
 - **Keep secrets out of output.** Optional keys live in the OS credential store (or an owner-only file); `keys list` and `doctor` print where a key comes from, never the key.
 - **Stay local by default.** Optional cloud helpers (Gemini, Jev) are off until you add a key. Gemini transcription, if you enable it, uploads a cropped image of the conversation to Google; tie-break helpers receive only anonymous match features, never room names or message text.
 
@@ -70,12 +71,12 @@ Details: [Privacy](#privacy), [Limits](#limits), [SECURITY.md](SECURITY.md).
 
 ## Install
 
-Pick one. Releases are on the [v0.1.12 page](../../releases/tag/v0.1.12); checksums for every file are in `SHA256SUMS.txt` there.
+Pick one. Releases are on the [v0.1.13 page](../../releases/tag/v0.1.13); checksums for every file are in `SHA256SUMS.txt` there.
 
 | You use | Install |
 |---|---|
-| **macOS** (Apple silicon or Intel, one universal binary) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.12/kakaocli-0.1.12-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
-| **Windows x64** | Download [kakaocli-0.1.12-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.12/kakaocli-0.1.12-windows-x64.zip) and unzip to `%LOCALAPPDATA%\kakaocli\`. It carries the official Microsoft ONNX Runtime DLLs for local OCR. |
+| **macOS** (Apple silicon or Intel, one universal binary) | `curl -L https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.13/kakaocli-0.1.13-macos-universal.tar.gz \| tar xz && mv kakaocli ~/.local/bin/` |
+| **Windows x64** | Download [kakaocli-0.1.13-windows-x64.zip](https://github.com/elfenomenokim/kakaocli/releases/download/v0.1.13/kakaocli-0.1.13-windows-x64.zip) and unzip to `%LOCALAPPDATA%\kakaocli\`. It carries the official Microsoft ONNX Runtime DLLs for local OCR. |
 | **Any OS with Rust** (Android path on Linux) | `cargo install kakaocli` (Rust 1.89+). On Windows prefer the zip: it bundles the DLLs RapidOCR needs. |
 | **From source** | `cargo build --release --locked`. Windows also needs the MSVC C++ build tools and `onnxruntime.dll` + `onnxruntime_providers_shared.dll` from the [Microsoft.ML.OnnxRuntime 1.26.0 NuGet package](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.26.0) (package SHA-256 `50cc3772668f04b8373ad65a36793f94699bc4e818f6e691fc68f1578c38ce42`) beside the exe; include the package license if you redistribute them. |
 
@@ -143,7 +144,9 @@ If the app is signed out, `kakaocli login` can fill the app's own login window f
 | `read --watch` | Keep reading and print only new messages (`--interval`, 5 s minimum and default) | ✓ | ✓ | ✓ |
 | `read --since-last` | Only what arrived since the previous read of that room | ✓ | ✓ | ✓ |
 | `read --since HH:MM` | Only today's messages from that time on (24-hour clock) | ✓ | ✓ | |
-| `send --chat NAME --text TEXT` | Send one line, guarded (one non-empty line, at most 4000 UTF-16 units, no control characters) | ✓ | ✓ | ✓ |
+| `send --chat NAME --text TEXT` | Send one message, guarded (not empty, at most 4000 UTF-16 units, no control characters; several lines on macOS and Windows) | ✓ | ✓ | ✓ |
+| `send --draft` | Prepare the message or the files in the room and stop; you press send | ✓ | ✓ | |
+| `send --file PATH` | Send files of one folder (repeat it for each file), then the text if there is one | | ✓ | |
 | `send --dry-run` | Show what would be sent; touch nothing | ✓ | ✓ | ✓ |
 | `send --self` | Same share-picker route, for your own self chat (requires `--android`) | | | ✓ |
 | `friends` / `open-chats` | List visible friends / joined Open Chat rooms | | | ✓ |
@@ -214,11 +217,12 @@ What each platform checks before it sends:
 
 | Check | macOS | Windows | Android |
 |---|:-:|:-:|:-:|
-| `send_enabled = true` | ✓ | ✓ | ✓ |
+| `send_enabled = true` (not for `--draft`) | ✓ | ✓ | ✓ |
 | Exact room (title) | window title | window title | exact row in Kakao's share picker |
 | Message field empty | ✓ | ✓ | n/a (picker route) |
 | Text verified before Enter | field value read back | paste read back, clipboard restored | n/a |
-| Clipboard | not used (types keys) | pasted then restored; a non-text clipboard is never overwritten (text is typed instead) | not used |
+| Files | n/a | number and send button read in KakaoTalk's own dialog | n/a |
+| Clipboard | not used (types one line, sets several) | pasted then restored; a non-text clipboard is never overwritten (text is typed or inserted instead); not used for files | not used |
 | Unlocked-screen check (no idle wait) | ✓ | ✓ | refuses a secure-locked phone |
 | Rate limit (`send_interval_seconds`, `send_burst`) | ✓ | ✓ | ✓ |
 | Delivery confirmed | room read-back (`delivery_verified`) | room read-back (`delivery_verified`) | `appeared` read-back |
@@ -315,7 +319,9 @@ Environment: `KAKAOTALK_ID` / `KAKAOTALK_PASSWORD` (login), `GEMINI_API_KEY`, `G
 
 - Reads return only the newest part of a room. Times and senders can be `null`; repeated identical lines carry no ID to tell them apart.
 - One desktop sign-in per account is Kakao's rule, not ours.
-- A send is one line (4000 UTF-16 units at most). A desktop read-back sees only the visible conversation; without Screen Recording (macOS) or on a locked desktop it cannot verify and reports `delivery_verified: false` with the reason. On Windows it can also be `false` for a message that did arrive, because OCR misread it: run `read` before you send again.
+- A send is one message of at most 4000 UTF-16 units; on Android it is one line. Without Screen Recording (macOS) or without a readable room it cannot verify and reports `delivery_verified: false` with the reason. That does not mean that the message was lost: run `read` before you send again.
+- `--draft` never overwrites what is in the message field. A second draft is refused until the first one is sent or removed.
+- After `--draft` your previous window comes back to the front, so the prepared room can lie behind it.
 
 **macOS**
 
@@ -328,6 +334,12 @@ Environment: `KAKAOTALK_ID` / `KAKAOTALK_PASSWORD` (login), `GEMINI_API_KEY`, `G
 
 **Windows**
 
+- `--file` takes files of one folder; KakaoTalk's file window refuses more. With `--file --draft --text`, only the files are prepared and `text_pending` is `true`: press send in the dialog, then run `send --draft` with the text.
+- Files and a text in one call count as two messages for the rate limit. Both places are taken at the start, or nothing is sent; with `send_burst = 1`, send them apart.
+- `dialog_file_count` is checked against the number of your files. `dialog_file_names` is read by OCR and can have wrong letters.
+- For several pictures KakaoTalk asks one more question (사진 묶어보내기). kakaocli does not answer it: it stops and says so. Send the pictures one by one, or use `--draft`.
+- With a picture or files on the clipboard the message is sent, but it cannot be copied from the room, so a send can come back unverified.
+- If KakaoTalk shows no file dialog after it took the files, kakaocli stops with an error and says that they may have been sent.
 - Sends work on KakaoTalk 26.10.0.5364 and 26.11.0.5380 (both tested); other versions are read-only.
 - When two rooms have the same name (your self chat and an open chat, for example), kakaocli opens neither: open the right one in KakaoTalk and run the command again. An open room is always used as it is.
 - `send` into a room that is not open yet needs the layout of 26.11. Where it cannot read the whole search, it sends nothing and asks you to open the room first; `read` opens the first result and says so in `note`.
