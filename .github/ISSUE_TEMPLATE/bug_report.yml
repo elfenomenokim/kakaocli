@@ -14,7 +14,7 @@ body:
       label: What happened
       description: The command you ran and what you observed.
       placeholder: |
-        kakaocli read --chat "Example" --json returned count 0 with note native_ocr_timeout
+        katokbridge read --chat "Example" --json returned count 0 with note native_ocr_timeout
     validations:
       required: true
   - type: textarea
@@ -27,7 +27,7 @@ body:
     id: version
     attributes:
       label: Version
-      description: The kakaocli version (`kakaocli --version`) or the commit you built.
+      description: The katokbridge version (`katokbridge --version`) or the commit you built.
       placeholder: 0.1.0
     validations:
       required: true
@@ -35,7 +35,7 @@ body:
     id: platform
     attributes:
       label: Setup and platform
-      description: Android only / Mac only / Windows only / mix, the OS version, and the KakaoTalk version (`kakaocli status`).
+      description: Android only / Mac only / Windows only / mix, the OS version, and the KakaoTalk version (`katokbridge status`).
       placeholder: Mac only, macOS 15.2, KakaoTalk 25.9.1
     validations:
       required: true
@@ -43,7 +43,7 @@ body:
     id: doctor
     attributes:
       label: doctor output
-      description: Output of `kakaocli doctor` with private paths removed.
+      description: Output of `katokbridge doctor` with private paths removed.
       render: text
     validations:
       required: false

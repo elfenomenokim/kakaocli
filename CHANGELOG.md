@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
+The tool is now called **katokbridge**. It was kakaocli.
+
+### Added
+
+- `katokbridge mcp` connects Claude, Codex and other AI apps: they can check the status, list rooms,
+  read a room and leave a draft. Sending is offered only with `mcp --allow-send` and
+  `send_enabled = true`. `--android mcp` serves the phone, without drafts.
+- `install.ps1` (Windows) and `install.sh` (macOS) install the latest release and check its checksum.
+
+### Changed
+
+- The command, the release files and the crate are named katokbridge. An existing `kakaocli` settings
+  folder, model cache and stored keys are still used, and so is `KAKAOCLI_GEMINI_OCR`. The Mac installer
+  points an existing `kakaocli` in the same folder to the new program.
+- `KAKAOCLI_DEBUG` is now `KATOKBRIDGE_DEBUG`.
+- New README in both languages. Commands, limits, tested devices and privacy moved to `docs/` and `docs/ko/`.
+
 ## [0.1.13] - 2026-12-24
 
 ### Added

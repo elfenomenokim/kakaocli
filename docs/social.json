@@ -1,16 +1,17 @@
 {
-  "name": "kakaocli",
-  "sentence": "Read and send KakaoTalk messages from your terminal, in the app you already use.",
-  "tag": "RUST · UNOFFICIAL",
+  "name": "katokbridge",
+  "sentence": "Let Claude read your KakaoTalk. Windows, Mac and Android.",
+  "tag": "MCP · CLI · UNOFFICIAL",
   "terminal": [
-    "$ kakaocli --android send --self …",
-    "text: Hello from kakaocli!",
-    "route: kakao-picker",
-    "appeared: true"
+    "$ claude",
+    "> What do people in the",
+    "  Project team room want from me?",
+    "1. Make the logo a little bigger",
+    "2. Upload the slides by 6 today"
   ],
   "flow": [
-    "Resolve the exact room",
-    "Check room, draft and rate limit",
-    "Send, then read the room back"
+    "Your signed-in KakaoTalk",
+    "katokbridge mcp",
+    "Claude, Codex or a script"
   ]
 }

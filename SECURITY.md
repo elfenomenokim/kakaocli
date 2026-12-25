@@ -13,7 +13,7 @@ problem is already fixed.
 ## Reporting a vulnerability
 
 Report it privately, not in a public issue: use the
-[Report a vulnerability](https://github.com/elfenomenokim/kakaocli/security/advisories/new)
+[Report a vulnerability](https://github.com/elfenomenokim/katokbridge/security/advisories/new)
 form on the repository's Security tab.
 
 Include the command you ran, your setup (Android / macOS / Windows), the KakaoTalk

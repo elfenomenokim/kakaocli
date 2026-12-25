@@ -2481,7 +2481,7 @@ pub fn open_via_search(main: &Window, p: &Profile, name: &str) -> Result<Window>
         bail!("the search result did not open the room")
     })();
     let _ = set_control_text(field, "");
-    if std::env::var_os("KAKAOCLI_DEBUG").is_some()
+    if std::env::var_os("KATOKBRIDGE_DEBUG").is_some()
         && let Err(e) = &result
     {
         eprintln!("search: {e:#}");
@@ -2575,7 +2575,7 @@ fn results(main: &Window, field: HWND, name: &str) -> Result<Vec<(String, POINT)
                 break;
             }
         }
-        if std::env::var_os("KAKAOCLI_DEBUG").is_some() {
+        if std::env::var_os("KATOKBRIDGE_DEBUG").is_some() {
             eprintln!("search row: {text:?}");
         }
         let middle = y + (top + bottom) / 2;
@@ -2817,7 +2817,7 @@ fn open_first_result(main: &Window, p: &Profile, name: &str, me: bool) -> Result
         // before that still shows search results (26.11), outside the list control.
         std::thread::sleep(Duration::from_millis(600));
     }
-    if std::env::var_os("KAKAOCLI_DEBUG").is_some()
+    if std::env::var_os("KATOKBRIDGE_DEBUG").is_some()
         && let Err(e) = &result
     {
         eprintln!("search: {e:#}");
@@ -2947,7 +2947,7 @@ fn find_row_by_scrolling(main: &Window, pane: Pane, wanted: &str, name: &str) ->
     // Leave the person's list at the top, where the search started.
     let _ = scroll_list(main, 60);
     bail!(
-        "no chat row matches {}; check the name or refresh the index with `kakaocli index --refresh`",
+        "no chat row matches {}; check the name or refresh the index with `katokbridge index --refresh`",
         crate::visible_text(name)
     )
 }

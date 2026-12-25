@@ -113,7 +113,7 @@ impl State {
             }
             "device_verification_required" => "Approve this computer in KakaoTalk on your phone.",
             "credentials_required" => {
-                "Run kakaocli keys set kakao, configure key_files, or sign in directly in KakaoTalk."
+                "Run katokbridge keys set kakao, configure key_files, or sign in directly in KakaoTalk."
             }
             "unconfirmed" => "Inspect the KakaoTalk window and run login again after sign-in.",
             _ => "",
@@ -366,7 +366,7 @@ pub fn continue_if_needed(
             let result = run(p, store, false, idle, 45, false)?;
             anyhow::ensure!(
                 result["login_state"] == "signed_in",
-                "KakaoTalk sign-in needed; run kakaocli login: {}",
+                "KakaoTalk sign-in needed; run katokbridge login: {}",
                 result["instruction"]
                     .as_str()
                     .unwrap_or("complete sign-in in the app")
@@ -421,7 +421,7 @@ pub fn run(
                 }
                 "device_verification_required" if !verification => {
                     eprintln!(
-                        "kakaocli: approve this computer in KakaoTalk on your phone; waiting up to {wait_seconds} seconds"
+                        "katokbridge: approve this computer in KakaoTalk on your phone; waiting up to {wait_seconds} seconds"
                     );
                     verification = true;
                 }

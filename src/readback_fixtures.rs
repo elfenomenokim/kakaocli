@@ -1,7 +1,7 @@
 //! Saved read-back captures for the desktop delivery matcher.
 //!
 //! Each constant is the message list one visible conversation produced after
-//! OCR and bubble assembly (the `messages` array of `kakaocli read --json`),
+//! OCR and bubble assembly (the `messages` array of `katokbridge read --json`),
 //! newest last. The shapes are copied from captures; the bubble text, times and
 //! sender names are replaced with a neutral sample, so no real conversation is
 //! stored here. A `me` sender is a bubble on our side of the room.

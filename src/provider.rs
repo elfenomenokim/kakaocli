@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 pub fn gemini_ocr_off(settings: &Settings) -> bool {
-    settings.no_gemini || std::env::var("KAKAOCLI_GEMINI_OCR").as_deref() == Ok("off")
+    settings.no_gemini || ["KATOKBRIDGE_GEMINI_OCR", "KAKAOCLI_GEMINI_OCR"]
+            .iter()
+            .any(|name| std::env::var(name).as_deref() == Ok("off"))
 }
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()

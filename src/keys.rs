@@ -102,17 +102,21 @@ fn file_value(file: &Path, name: &str) -> Option<String> {
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn entry(kind: Kind) -> Result<keyring::Entry, keyring::Error> {
+    keyring::Entry::new("katokbridge", kind.name())
+}
+
+/// Where the tool kept a key while it was called kakaocli (until 0.1.13).
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn old_entry(kind: Kind) -> Result<keyring::Entry, keyring::Error> {
     keyring::Entry::new("kakaocli", kind.name())
 }
 
 fn secure_get(kind: Kind) -> Option<String> {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
-        entry(kind)
-            .ok()?
-            .get_password()
-            .ok()
-            .filter(|v| !v.trim().is_empty())
+        [entry(kind), old_entry(kind)]
+            .into_iter()
+            .find_map(|slot| slot.ok()?.get_password().ok().filter(|v| !v.trim().is_empty()))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -137,10 +141,16 @@ fn secure_set(kind: Kind, value: &str) -> bool {
 
 fn secure_remove(kind: Kind) -> Result<bool> {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    match entry(kind).and_then(|slot| slot.delete_credential()) {
-        Ok(()) => Ok(true),
-        Err(keyring::Error::NoEntry) => Ok(false),
-        Err(_) => anyhow::bail!("credential store could not confirm removal"),
+    {
+        let mut removed = false;
+        for slot in [entry(kind), old_entry(kind)] {
+            match slot.and_then(|slot| slot.delete_credential()) {
+                Ok(()) => removed = true,
+                Err(keyring::Error::NoEntry) => {}
+                Err(_) => anyhow::bail!("credential store could not confirm removal"),
+            }
+        }
+        Ok(removed)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -463,7 +473,7 @@ pub fn hint(kind: Kind, purpose: &str) {
     };
     if !flag.swap(true, Ordering::Relaxed) {
         eprintln!(
-            "kakaocli: a {} key can improve {purpose}; run kakaocli keys set {}",
+            "katokbridge: a {} key can improve {purpose}; run katokbridge keys set {}",
             kind.name(),
             kind.name()
         );

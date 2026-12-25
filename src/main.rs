@@ -16,6 +16,7 @@ mod android;
 mod index;
 mod keys;
 mod login;
+mod mcp;
 #[cfg(any(target_os = "macos", windows, test))]
 mod history;
 #[cfg(target_os = "macos")]
@@ -184,6 +185,12 @@ enum Verb {
     Start,
     Quit,
     Doctor,
+    /// Serve these commands to an AI app (Claude, Codex) as an MCP server on stdin and stdout.
+    Mcp {
+        /// Offer sending too. It also needs send_enabled = true in config.toml.
+        #[arg(long)]
+        allow_send: bool,
+    },
 }
 
 fn parse_since(text: &str) -> std::result::Result<u16, String> {
@@ -495,9 +502,12 @@ fn data_path() -> Result<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
     };
-    Ok(base
-        .context("cannot locate per-user data dir")?
-        .join("kakaocli"))
+    Ok(app_dir(&base.context("cannot locate per-user data dir")?))
+}
+/// Our folder under `base`. The tool was called kakaocli until 0.1.13, and a folder from then stays in use.
+pub(crate) fn app_dir(base: &Path) -> PathBuf {
+    let (new, old) = (base.join("katokbridge"), base.join("kakaocli"));
+    if !new.exists() && old.is_dir() { old } else { new }
 }
 fn state_file(dir: &Path, key: &str) -> Result<std::fs::File> {
     std::fs::create_dir_all(dir)?;
@@ -510,7 +520,7 @@ fn state_file(dir: &Path, key: &str) -> Result<std::fs::File> {
     }
     let f = opts.open(dir.join(key))?;
     f.try_lock()
-        .map_err(|_| anyhow::anyhow!("another kakaocli command holds this state"))?;
+        .map_err(|_| anyhow::anyhow!("another katokbridge command holds this state"))?;
     Ok(f)
 }
 fn save(f: &mut std::fs::File, s: &str) -> Result<()> {
@@ -774,6 +784,28 @@ fn run() -> Result<()> {
     if let Verb::Setup { check, yes } = cli.verb {
         let code = setup::run(check, yes, &path, &settings, &store)?;
         std::process::exit(code);
+    }
+    if let Verb::Mcp { allow_send } = cli.verb {
+        if allow_send && !settings.send_enabled {
+            eprintln!("katokbridge: sending stays off; set send_enabled = true in {}", path.display());
+        }
+        let mut options = Vec::<std::ffi::OsString>::new();
+        for (on, flag) in [
+            (cli.android, "--android"),
+            (cli.no_rapidocr, "--no-rapidocr"),
+            (cli.no_gemini, "--no-gemini"),
+        ] {
+            if on {
+                options.push(flag.into());
+            }
+        }
+        if let Some(serial) = cli.serial {
+            options.extend(["--serial".into(), serial.into()]);
+        }
+        if let Some(config) = cli.config {
+            options.extend(["--config".into(), config.into()]);
+        }
+        return mcp::serve(options, !cli.android, allow_send && settings.send_enabled);
     }
     if let Verb::Keys { action } = cli.verb {
         return out(fmt, &store.run(action)?);
@@ -1527,7 +1559,7 @@ fn run() -> Result<()> {
             value["delivery_wait_ms"] = json!(delivery.waited_ms);
             out(fmt, &value)?;
         }
-        Verb::Doctor | Verb::Keys { .. } | Verb::Login { .. } | Verb::Setup { .. } => {
+        Verb::Doctor | Verb::Keys { .. } | Verb::Login { .. } | Verb::Mcp { .. } | Verb::Setup { .. } => {
             unreachable!()
         }
     }
@@ -1596,7 +1628,7 @@ fn desktop_ready(verb: &Verb) -> Result<()> {
         native::installed(),
         "KakaoTalk is not installed on this computer; install it first{hint}"
     );
-    anyhow::bail!("KakaoTalk is not running; start it with `kakaocli start`{hint}")
+    anyhow::bail!("KakaoTalk is not running; start it with `katokbridge start`{hint}")
 }
 fn adb_attached() -> bool {
     std::process::Command::new("adb")
@@ -1617,7 +1649,7 @@ fn main() {
         std::process::exit(native::vision_worker_main().unwrap_or(1));
     }
     if let Err(e) = run() {
-        eprintln!("kakaocli: {}", visible_text(&format!("{e:#}")));
+        eprintln!("katokbridge: {}", visible_text(&format!("{e:#}")));
         std::process::exit(1);
     }
 }

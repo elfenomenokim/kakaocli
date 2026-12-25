@@ -61,16 +61,15 @@ fn directory(settings: &Settings) -> Option<PathBuf> {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let root = if cfg!(windows) {
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("kakaocli")
-            .join("cache")
+        crate::app_dir(&PathBuf::from(std::env::var_os("LOCALAPPDATA")?)).join("cache")
     } else if cfg!(target_os = "macos") {
-        home?.join("Library").join("Caches").join("kakaocli")
+        crate::app_dir(&home?.join("Library").join("Caches"))
     } else {
-        std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home.map(|p| p.join(".cache")))?
-            .join("kakaocli")
+        crate::app_dir(
+            &std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| home.map(|p| p.join(".cache")))?,
+        )
     };
     Some(root.join("rapidocr"))
 }
@@ -159,7 +158,7 @@ pub fn doctor(settings: &Settings) -> Value {
             .is_some_and(|dir| cached(&dir, &DET).is_some() && cached(&dir, &REC).is_some());
     json!({"present": active, "models_cached_and_verified": verified,
         "improves": if !runtime_available() {
-            "put the supported onnxruntime.dll beside kakaocli.exe to enable local Korean OCR"
+            "put the supported onnxruntime.dll beside katokbridge.exe to enable local Korean OCR"
         } else if !active {
             "local Korean OCR disabled or no cache directory"
         } else if verified {

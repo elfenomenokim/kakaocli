@@ -2,36 +2,36 @@
 
 ## Set up for a user
 
-Goal: the user can run `kakaocli read --chat "<name>"` against the KakaoTalk they are
+Goal: the user can run `katokbridge read --chat "<name>"` against the KakaoTalk they are
 signed into, on the setup they actually have (Android only, Mac only, Windows only, or a
 mix). Nothing here needs the person except the steps listed as theirs.
 
 1. Pick the setup with the user. One question: "카카오톡을 쓰는 기기가 무엇인가요? 폰만,
    Mac만, Windows만, 아니면 섞어서?" Each path below is independent; repeat for each device.
 2. Check what is present.
-   - `kakaocli --version` prints a version. If not, install from Releases or build:
+   - `katokbridge --version` prints a version. If not, install from Releases or build:
      `cargo build --release --locked` (Rust 1.89+; Windows also needs the MSVC C++ build
      tools and the ONNX Runtime DLLs from the README's Install section).
    - Desktop paths: KakaoTalk is installed and signed in. Android path: `adb version`
      prints a version and `adb devices` lists the phone as `device` (not `unauthorized`).
 3. Steps only the person can do — say them exactly:
    - Desktop: "카카오톡에 로그인해 주세요. 다른 PC에서 로그인 중이면 이 PC를 쓸지 묻는
-     창이 뜹니다." Then run `kakaocli login`; if the phone asks, "폰에서 이 컴퓨터를
+     창이 뜹니다." Then run `katokbridge login`; if the phone asks, "폰에서 이 컴퓨터를
      승인해 주세요."
    - macOS: "시스템 설정 → 개인정보 보호 및 보안에서 이 터미널에 화면 녹음과 손쉬운
      사용을 허용하고 터미널을 다시 열어 주세요."
-   - Windows: install the Korean OCR language capability if `kakaocli doctor` says it is
+   - Windows: install the Korean OCR language capability if `katokbridge doctor` says it is
      absent.
    - Android: "폰에서 개발자 옵션 → USB 디버깅을 켜고, 연결 후 뜨는 승인 창을 허용해
      주세요. 폰 잠금을 풀고 카카오톡을 열어 두세요."
-4. Prove it works: `kakaocli doctor` (every line answers, no error), then
-   `kakaocli chats` lists at least one room, then `kakaocli read --chat "<exact room>"
+4. Prove it works: `katokbridge doctor` (every line answers, no error), then
+   `katokbridge chats` lists at least one room, then `katokbridge read --chat "<exact room>"
    --json` returns messages. For Android prefix every command with `--android`.
 5. If a step fails, in this order:
    - `doctor` reports a permission false: redo step 3 for that permission; macOS needs a
      terminal restart after granting.
-   - "no open room has that exact title": run `kakaocli index --refresh`, then use an
-     exact name from `kakaocli chats`.
+   - "no open room has that exact title": run `katokbridge index --refresh`, then use an
+     exact name from `katokbridge chats`.
    - A read refuses with "screen is locked" or a capture error: unlock the PC; nothing waits
      for the screen to go idle, so a person who is using it is not a reason to refuse.
    - Sends refuse: `send_enabled` is false by default; set it in `config.toml` only after

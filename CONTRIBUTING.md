@@ -1,13 +1,13 @@
-# Contributing to kakaocli
+# Contributing to katokbridge
 
 Fixes and reports are welcome. You do not need to ask before opening a pull request for
 a bug fix.
 
 ## Before you start
 
-- **A bug:** open an [issue](https://github.com/elfenomenokim/kakaocli/issues/new/choose)
+- **A bug:** open an [issue](https://github.com/elfenomenokim/katokbridge/issues/new/choose)
   with the command you ran, your setup (Android only / Mac only / Windows only / mix),
-  the KakaoTalk version, and `kakaocli doctor` output with any private paths removed.
+  the KakaoTalk version, and `katokbridge doctor` output with any private paths removed.
 - **A bigger change** (a new verb, a new provider, a change to the send verification
   chain): open an issue first so the shape can be agreed before you write it.
 - **A security problem:** do not open a public issue. See [SECURITY.md](SECURITY.md).
@@ -17,8 +17,8 @@ a bug fix.
 Rust 1.89+.
 
 ```sh
-git clone https://github.com/elfenomenokim/kakaocli
-cd kakaocli
+git clone https://github.com/elfenomenokim/katokbridge
+cd katokbridge
 cargo build --release --locked
 cargo test --locked
 ```

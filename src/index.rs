@@ -62,7 +62,7 @@ impl Index {
         ensure!(bytes.len() <= 2 * 1024 * 1024, "room index too large");
         serde_json::from_slice(&bytes)
             .map(Some)
-            .context("invalid room index; run kakaocli index --refresh")
+            .context("invalid room index; run katokbridge index --refresh")
     }
     fn write(&self, dir: &Path) -> Result<()> {
         let mut f = state_file(dir, "room-index.json")?;

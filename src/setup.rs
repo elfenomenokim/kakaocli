@@ -1,6 +1,6 @@
 //! First-run detection and a config written from the user's own answers.
 //!
-//! `kakaocli setup` never asks about a host it cannot see: it detects the
+//! `katokbridge setup` never asks about a host it cannot see: it detects the
 //! machine, offers only the paths that exist there, and treats every provider
 //! key as optional. `--check` runs the same detection and prints the proposed
 //! config without writing. `--yes` accepts every default.
@@ -325,20 +325,20 @@ pub fn run(
             }
         }
     } else {
-        println!("non-interactive: keys and sign-in are left for `kakaocli keys set` and `kakaocli login`.");
+        println!("non-interactive: keys and sign-in are left for `katokbridge keys set` and `katokbridge login`.");
     }
     let text = config_text(settings, send, agent_only, android_serial.as_deref());
     write_config(config, &text)?;
     println!("\nwrote {}", config.display());
     println!("\nnext:");
     if use_desktop {
-        println!("  kakaocli doctor");
-        println!("  kakaocli status");
-        println!("  kakaocli read --chat \"Example chat\" --json");
+        println!("  katokbridge doctor");
+        println!("  katokbridge status");
+        println!("  katokbridge read --chat \"Example chat\" --json");
     }
     if use_android {
-        println!("  kakaocli --android chats");
-        println!("  kakaocli --android read --chat \"Example chat\" --json");
+        println!("  katokbridge --android chats");
+        println!("  katokbridge --android read --chat \"Example chat\" --json");
     }
     if send {
         println!("  sending is enabled; try a dry run, then a self chat");

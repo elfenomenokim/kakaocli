@@ -2,7 +2,7 @@
 
 ## Our pledge
 
-We want kakaocli to be a welcoming project for everyone, whatever their age, body,
+We want katokbridge to be a welcoming project for everyone, whatever their age, body,
 disability, ethnicity, gender identity and expression, level of experience, education,
 nationality, personal appearance, race, religion, or sexual identity and orientation.
 
@@ -31,7 +31,7 @@ someone represents the project elsewhere.
 
 Reports go to the maintainer, [@elfenomenokim](https://github.com/elfenomenokim), through
 GitHub. For something you would rather not post in public, use
-[Report a vulnerability](https://github.com/elfenomenokim/kakaocli/security/advisories/new)
+[Report a vulnerability](https://github.com/elfenomenokim/katokbridge/security/advisories/new)
 and say it is a conduct report. Every report is reviewed and the reporter's privacy is
 respected.
 
