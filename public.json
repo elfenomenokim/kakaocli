@@ -36,6 +36,7 @@
     ".github/workflows/opencode-review.yml",
     ".github/workflows/claude.yml",
     ".github/workflows/tests.yml",
+    ".github/workflows/mcp-registry.yml",
     "src/main.rs",
     "src/history.rs",
     "src/mac_history.rs",
