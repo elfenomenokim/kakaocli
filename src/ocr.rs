@@ -910,7 +910,7 @@ fn text_confidence(lines: &[Line]) -> Option<f32> {
         .filter_map(|l| l.score)
         .fold((0u32, 0.0f32), |(n, sum), score| (n + 1, sum + score));
     #[allow(clippy::cast_precision_loss)]
-    (n > 0).then(|| sum / n as f32)
+    (n > 0).then_some(sum / n as f32)
 }
 
 pub fn chat_names(lines: Vec<Line>) -> Vec<String> {

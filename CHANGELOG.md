@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-26
+
+No change in what the program does; the prebuilt files on the release page stay at 0.2.0.
+
+### Added
+
+- `server.json` for the official MCP Registry. It starts `katokbridge mcp`, with sending off.
+
+### Changed
+
+- `serde` is locked to 1.0.230, because 1.0.229 was withdrawn from crates.io.
+
 ## [0.2.0] - 2026-12-26
 
 The tool is now called **katokbridge**. It was kakaocli.

@@ -21,6 +21,7 @@
     "LICENSE",
     ".gitignore",
     "public.json",
+    "server.json",
     "README.md",
     "README.ko.md",
     "AGENTS.md",

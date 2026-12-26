@@ -101,6 +101,8 @@ Agents that run shell commands, such as Claude Code and Codex, can also call `ka
 
 [All limits](https://github.com/elfenomenokim/katokbridge/blob/main/docs/limits.md) · [Commands](https://github.com/elfenomenokim/katokbridge/blob/main/docs/commands.md) · [Tested devices and versions](https://github.com/elfenomenokim/katokbridge/blob/main/docs/tested.md) · [What is stored](https://github.com/elfenomenokim/katokbridge/blob/main/docs/privacy.md) · [Update and remove](https://github.com/elfenomenokim/katokbridge/blob/main/docs/install.md#update-and-remove)
 
+MCP Registry name: `mcp-name: io.github.elfenomenokim/katokbridge`
+
 ---
 
 If it helps, a star makes it easier for the next person stuck with KakaoTalk to find it. If a room does not read, [open an issue](https://github.com/elfenomenokim/katokbridge/issues).

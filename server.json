@@ -1,0 +1,27 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.elfenomenokim/katokbridge",
+  "title": "katokbridge",
+  "description": "Read recent KakaoTalk chats on Windows, Mac, or Android. Sending is off by default.",
+  "repository": {
+    "url": "https://github.com/elfenomenokim/katokbridge",
+    "source": "github"
+  },
+  "version": "0.2.1",
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "katokbridge",
+      "version": "0.2.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}
