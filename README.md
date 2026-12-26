@@ -110,3 +110,5 @@ If it helps, a star makes it easier for the next person stuck with KakaoTalk to 
 This tool used to be called kakaocli. [Your settings still work.](https://github.com/elfenomenokim/katokbridge/blob/main/docs/install.md#coming-from-kakaocli)
 
 [MIT](https://github.com/elfenomenokim/katokbridge/blob/main/LICENSE) · A personal project, not affiliated with Kakao.
+
+[![katokbridge on Glama](https://glama.ai/mcp/servers/elfenomenokim/katokbridge/badges/score.svg)](https://glama.ai/mcp/servers/elfenomenokim/katokbridge)

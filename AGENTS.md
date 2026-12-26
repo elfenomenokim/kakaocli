@@ -117,7 +117,7 @@ private helper.
 
 ## Do not
 
-- Do not publish to GitHub or crates.io, or run `public_export.py --push`, without owner
+- Do not publish to GitHub or crates.io, or run `feno-publish public-export --push`, without owner
   review.
 - Do not put real home paths, host names, device names, credentials, chat room names or
   account data in code, docs or tests. `release/PRIVATE_TRACES.md` lists the known ones.
